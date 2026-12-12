@@ -1,13 +1,12 @@
 use pyo3::prelude::*;
 
 mod routing;
-mod json;
 mod static_files;
 
-/// A Python module implemented in Rust.
+/// High-performance Rust core extension for Gobstopper.
 #[pymodule]
-fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // HTTP routing
+fn _core(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // HTTP / WebSocket routing
     m.add_class::<routing::Router>()?;
     m.add_class::<routing::RouterStats>()?;
     m.add_class::<routing::RouteConflict>()?;
@@ -15,9 +14,6 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Static file serving
     m.add_class::<static_files::StaticHandler>()?;
-
-    // JSON utilities
-    json::register_json_functions(py, m)?;
 
     Ok(())
 }
