@@ -14,11 +14,11 @@ import json
 import time
 import uuid
 from dataclasses import dataclass, field, asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from ..mcp import MCP
+from .server import MCP
 
 
 class PipelineStep(str, Enum):
@@ -98,7 +98,7 @@ class PipelineRun:
     options: Dict[str, Any] = field(default_factory=dict)
     metrics: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
-    created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     completed_at: Optional[str] = None
 
     def to_output(self) -> Dict[str, Any]:
@@ -175,12 +175,13 @@ class PipelinePolicy:
 class FingerprintDedupePolicy(PipelinePolicy):
     """Compute content hash and short-circuit if already indexed."""
 
-    def __init__(self, chunks_collection):
+    def __init__(self, chunks_collection, content_loader: Optional[Callable] = None):
         self.chunks = chunks_collection
+        self._content_loader = content_loader
 
     async def before_run(self, ctx: PipelineContext) -> None:
-        if ctx.source.get("kind") == "blob_ref":
-            content = await self._get_content(ctx.source["value"])
+        if ctx.source.get("kind") == "blob_ref" and self._content_loader is not None:
+            content = await self._content_loader(ctx.source["value"])
             fingerprint = hashlib.sha256(content).hexdigest()
 
             existing = await self.chunks.find_one(

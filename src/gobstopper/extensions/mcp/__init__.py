@@ -1,84 +1,117 @@
-"""
-Gobstopper MCP Extension
+"""Gobstopper MCP Extension (Model Context Protocol 2024-11-05 -> 2026-07-28).
 
-Model Context Protocol (MCP) support for Gobstopper applications.
-Enables AI agents to interact with Gobstopper apps via MCP tools, resources, and prompts.
-
-Based on the MCP specification: https://modelcontextprotocol.io/
-
-IMPORTANT: Gobstopper uses RSGI (Rust Server Gateway Interface) powered by Granian.
-For production, always use mcp.mount(app) to integrate MCP with the same
-Granian/RSGI server running your application.
-
-Example usage - Production (served by Granian):
-
-    from gobstopper import Gobstopper
-    from gobstopper.extensions.mcp import MCP
-
-    app = Gobstopper(__name__)
-    mcp = MCP(app)
-
-    @mcp.tool()
-    async def search_knowledge(query: str, limit: int = 10):
-        \"\"\"Search the knowledge base.\"\"\"
-        return await knowledge_search(query, limit)
-
-    # Mount on same Granian/RSGI server
-    mcp.mount(app, path="/mcp")
-
-    # Run with: granian --interface rsgi main:app
-
-Example usage - Blueprint-level MCP:
-
-    from gobstopper import Gobstopper
-    from gobstopper.core.blueprint import Blueprint
-    from gobstopper.extensions.mcp import MCP
-
-    app = Gobstopper(__name__)
-    admin_bp = Blueprint("admin", url_prefix="/admin")
-    admin_mcp = MCP(blueprint=admin_bp, namespace="admin")
-
-    @admin_mcp.tool()
-    async def admin_stats():
-        \"\"\"Admin-only statistics.\"\"\"
-        return {"users": 100}
-
-    app.register_blueprint(admin_bp)
-    admin_mcp.mount(app)  # Auto-mounts at /admin/mcp
-
-Example usage - Claude Desktop (STDIO subprocess):
-
-    # myapp.py
-    if __name__ == "__main__":
-        mcp.run(transport="stdio")
-
-    # Configure Claude Desktop to run this as MCP server
+Supports:
+- Streamable HTTP & 2026-07-28 Stateless Core served natively by Granian/RSGI
+- Persistent single-loop Async STDIO transport for local MCP clients
+- Shared JSON Schema 2020-12 ``inputSchema`` & ``outputSchema`` + ``structuredContent``
+- Tool ``title``, ``icons``, ``annotations``, rich content primitives, and ``MCPContext``
+- OAuth 2.1 / RFC 9728 Protected Resource Metadata, Origin DNS-rebinding defense & RBAC
+- Wired Middleware, Providers, Transforms, MCP Tasks extension, and OpenAPI route bridge
 """
 
-from .server import MCP, MCPServer
-from .decorators import tool, resource, prompt
-from .client import MCPClient
-from .transport import STDIOTransport, mount_mcp
-from .providers import Provider, LocalProvider
-from .embedding import KnowledgeMCP, PipelineStep, StepStatus, RunStatus
+from .auth import (
+    AuthContext,
+    ComponentAuth,
+    GobstopperSessionAuth,
+    MCPAuth,
+    OAuthBearerAuth,
+    OAuthProtectedResourceConfig,
+)
+from .client import MCPClient, MCPResourceProxy, MCPToolProxy, PromptMessage, ResourceContent, ToolResult
+from .decorators import prompt, resource, resource_template, tool
 from .docs import attach_mcp_docs
+from .embedding import KnowledgeMCP, PipelineStep, RunStatus, StepStatus
+from .middleware import (
+    MCPCache,
+    MCPErrorHandler,
+    MCPRateLimiter,
+    MCPRequestLogger,
+    MiddlewareChain,
+    MiddlewareContext,
+)
+from .providers import AggregateProvider, LocalProvider, Provider
+from .server import (
+    LATEST_PROTOCOL_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    AudioContent,
+    EmbeddedResource,
+    Icon,
+    ImageContent,
+    MCP,
+    MCPContext,
+    MCPError,
+    MCPServer,
+    ResourceLink,
+    TextContent,
+    ToolAnnotations,
+)
+from .transforms import (
+    AddMetadata,
+    ChainTransform,
+    DeprecateTool,
+    DescribeTool,
+    FilterByTag,
+    Namespace,
+    RenameTool,
+    Transform,
+)
+from .transport import STDIOTransport, mcp_handler, mount_mcp
 
 __all__ = [
+    "LATEST_PROTOCOL_VERSION",
+    "SUPPORTED_PROTOCOL_VERSIONS",
     "MCP",
     "MCPServer",
+    "MCPContext",
+    "MCPError",
+    "ToolAnnotations",
+    "Icon",
+    "TextContent",
+    "ImageContent",
+    "AudioContent",
+    "ResourceLink",
+    "EmbeddedResource",
     "tool",
     "resource",
+    "resource_template",
     "prompt",
+    "AuthContext",
+    "MCPAuth",
+    "OAuthBearerAuth",
+    "OAuthProtectedResourceConfig",
+    "ComponentAuth",
+    "GobstopperSessionAuth",
+    "MiddlewareContext",
+    "MCPRequestLogger",
+    "MCPRateLimiter",
+    "MCPCache",
+    "MCPErrorHandler",
+    "MiddlewareChain",
     "MCPClient",
+    "MCPToolProxy",
+    "MCPResourceProxy",
+    "ToolResult",
+    "ResourceContent",
+    "PromptMessage",
     "STDIOTransport",
+    "mcp_handler",
     "mount_mcp",
     "attach_mcp_docs",
     "Provider",
     "LocalProvider",
+    "AggregateProvider",
+    "Transform",
+    "Namespace",
+    "FilterByTag",
+    "RenameTool",
+    "DescribeTool",
+    "DeprecateTool",
+    "AddMetadata",
+    "ChainTransform",
     "KnowledgeMCP",
     "PipelineStep",
     "StepStatus",
     "RunStatus",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

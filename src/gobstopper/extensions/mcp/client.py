@@ -1,50 +1,65 @@
-"""
-MCP Client for calling external MCP servers.
+"""Non-blocking Async MCP Client supporting Streamable HTTP (2025-03-26 -> 2026-07-28).
 
-Provides a client interface to interact with MCP servers,
-supporting tools, resources, and prompts.
+Features:
+- Offloads HTTP I/O off the asyncio event loop (never blocks Granian workers!)
+- Respects exact endpoint URL (no blind ``/mcp`` path doubling)
+- Sends ``MCP-Protocol-Version``, ``Mcp-Method``, ``Mcp-Session-Id``, and ``Authorization``
+- Parses both ``application/json`` and Streamable HTTP ``text/event-stream`` (SSE) responses
+- Exposes ``ToolResult.structured_content`` alongside ``.content``, ``.text``, and ``.json()``
 """
+
+from __future__ import annotations
 
 import asyncio
-import json
-from typing import Any, Dict, List, Optional, Callable
-from dataclasses import dataclass
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any
+
+import msgspec
+
+from .server import LATEST_PROTOCOL_VERSION
+
+_JSON_ENC = msgspec.json.Encoder()
+_JSON_DEC = msgspec.json.Decoder()
 
 
 @dataclass
 class ToolResult:
-    """Result from calling an MCP tool."""
+    """Result from calling an MCP tool (supports structuredContent + text/rich content)."""
 
-    content: List[Dict[str, Any]]
+    content: list[dict[str, Any]]
     is_error: bool = False
+    structured_content: dict[str, Any] | None = None
+    notifications: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def text(self) -> str:
-        """Get text content from result."""
         for item in self.content:
             if item.get("type") == "text":
                 return item.get("text", "")
         return ""
 
     def json(self) -> Any:
-        """Parse text content as JSON."""
+        if self.structured_content is not None:
+            return self.structured_content
         text = self.text
         if text:
             try:
-                return json.loads(text)
-            except json.JSONDecodeError:
+                return _JSON_DEC.decode(text)
+            except Exception:
                 return text
         return None
 
 
 @dataclass
 class ResourceContent:
-    """A resource content item."""
+    """A resource content item (text or base64 binary blob)."""
 
     uri: str
     mime_type: str
     text: str = ""
-    blob: Optional[str] = None
+    blob: str | None = None
 
 
 @dataclass
@@ -52,141 +67,212 @@ class PromptMessage:
     """A prompt message."""
 
     role: str
-    content: Dict[str, Any]
+    content: dict[str, Any]
+
+
+def _parse_sse_messages(raw: bytes) -> list[dict[str, Any]]:
+    """Parse JSON-RPC payloads from a Streamable HTTP ``text/event-stream`` body."""
+    messages: list[dict[str, Any]] = []
+    data_lines: list[str] = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+        elif line == "" and data_lines:
+            joined = "\n".join(data_lines)
+            data_lines.clear()
+            try:
+                obj = _JSON_DEC.decode(joined)
+                if isinstance(obj, dict):
+                    messages.append(obj)
+            except Exception:
+                pass
+    if data_lines:
+        try:
+            obj = _JSON_DEC.decode("\n".join(data_lines))
+            if isinstance(obj, dict):
+                messages.append(obj)
+        except Exception:
+            pass
+    return messages
 
 
 class MCPClient:
-    """
-    Client for calling external MCP servers.
-
-    Supports calling tools, reading resources, and getting prompts.
-
-    Example:
-        client = MCPClient("http://localhost:9000")
-
-        # Call a tool
-        result = await client.call_tool("search", {"query": "hello"})
-        print(result.text)
-
-        # Read a resource
-        resource = await client.read_resource("config://app")
-        print(resource.text)
-
-        # Get a prompt
-        prompt = await client.get_prompt("analyze", {"text": "hello"})
-        print(prompt)
-    """
+    """Non-blocking async client for external MCP Streamable HTTP servers."""
 
     def __init__(
         self,
-        url: str = "http://localhost:9000",
+        url: str = "http://localhost:8000/mcp",
+        *,
         timeout: float = 30.0,
-    ):
-        """
-        Initialize MCP client.
-
-        Args:
-            url: Base URL of MCP server
-            timeout: Request timeout in seconds
-        """
+        bearer_token: str | None = None,
+        protocol_version: str = LATEST_PROTOCOL_VERSION,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.url = url.rstrip("/")
         self.timeout = timeout
-        self._session_id: Optional[str] = None
+        self.bearer_token = bearer_token
+        self.protocol_version = protocol_version
+        self.extra_headers = dict(headers or {})
+        self._session_id: str | None = None
+        self._req_id: int = 0
 
-    async def _post(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Send a JSON-RPC request to the MCP server."""
-        import urllib.request
-        import urllib.error
+    def _next_id(self) -> int:
+        self._req_id += 1
+        return self._req_id
 
-        request = {
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-            "id": id(self),
+    def _endpoint_url(self) -> str:
+        return self.url
+
+    def _build_headers(self, method: str) -> dict[str, str]:
+        hdrs = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": self.protocol_version,
+            "Mcp-Method": method,
         }
+        hdrs.update(self.extra_headers)
+        if self.bearer_token:
+            hdrs["Authorization"] = f"Bearer {self.bearer_token}"
+        if self._session_id:
+            hdrs["Mcp-Session-Id"] = self._session_id
+        return hdrs
 
-        data = json.dumps(request).encode("utf-8")
-
+    def _sync_request(
+        self,
+        http_method: str,
+        payload: bytes | None,
+        headers: dict[str, str],
+    ) -> tuple[int, dict[str, str], bytes]:
         req = urllib.request.Request(
-            f"{self.url}/mcp",
-            data=data,
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            method="POST",
+            self._endpoint_url(),
+            data=payload,
+            headers=headers,
+            method=http_method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, resp_headers, resp.read()
+        except urllib.error.HTTPError as e:
+            body = e.read() if e.fp else b""
+            raise ValueError(
+                f"HTTP error {e.code}: {body.decode('utf-8', errors='replace')}"
+            ) from e
+
+    async def _post(
+        self, method: str, params: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        req_id = self._next_id()
+        payload = _JSON_ENC.encode(
+            {"jsonrpc": "2.0", "method": method, "params": params, "id": req_id}
+        )
+        headers = self._build_headers(method)
+        _status, resp_headers, raw = await asyncio.to_thread(
+            self._sync_request, "POST", payload, headers
         )
 
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                result = json.loads(response.read().decode("utf-8"))
+        if "mcp-session-id" in resp_headers:
+            self._session_id = resp_headers["mcp-session-id"]
+        if "mcp-protocol-version" in resp_headers:
+            self.protocol_version = resp_headers["mcp-protocol-version"]
 
-                if "error" in result:
-                    raise ValueError(f"MCP error: {result['error']}")
+        ctype = resp_headers.get("content-type", "")
+        notifications: list[dict[str, Any]] = []
+        if "text/event-stream" in ctype:
+            events = _parse_sse_messages(raw)
+            final_msg: dict[str, Any] | None = None
+            for evt in events:
+                if "id" in evt:
+                    final_msg = evt
+                else:
+                    notifications.append(evt)
+            if final_msg is None:
+                return {}, notifications
+            result_obj = final_msg
+        else:
+            result_obj = _JSON_DEC.decode(raw) if raw else {}
 
-                return result.get("result", {})
-        except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8") if e.fp else ""
-            raise ValueError(f"HTTP error {e.code}: {error_body}")
+        if "error" in result_obj:
+            raise ValueError(f"MCP error: {result_obj['error']}")
+        return result_obj.get("result", {}), notifications
 
-    async def list_tools(self) -> List[Dict[str, Any]]:
-        """List available tools on the server."""
-        result = await self._post("tools/list", {})
+    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        """Send a JSON-RPC 2.0 notification (no ``id``; expects ``202 Accepted``)."""
+        payload = _JSON_ENC.encode(
+            {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        )
+        headers = self._build_headers(method)
+        await asyncio.to_thread(self._sync_request, "POST", payload, headers)
+
+    async def initialize(self) -> dict[str, Any]:
+        """Perform MCP ``initialize`` handshake and send ``notifications/initialized``."""
+        result, _ = await self._post(
+            "initialize",
+            {
+                "protocolVersion": self.protocol_version,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "gobstopper-mcp-client",
+                    "version": "0.5.0",
+                },
+            },
+        )
+        if result.get("protocolVersion"):
+            self.protocol_version = result["protocolVersion"]
+        if result.get("sessionId"):
+            self._session_id = result["sessionId"]
+        await self.notify("notifications/initialized", {})
+        return result
+
+    async def ping(self) -> dict[str, Any]:
+        result, _ = await self._post("ping", {})
+        return result
+
+    async def list_tools(self, cursor: str | None = None) -> list[dict[str, Any]]:
+        params = {"cursor": cursor} if cursor else {}
+        result, _ = await self._post("tools/list", params)
         return result.get("tools", [])
 
-    async def list_resources(self) -> List[Dict[str, Any]]:
-        """List available resources on the server."""
-        result = await self._post("resources/list", {})
+    async def list_resources(self, cursor: str | None = None) -> list[dict[str, Any]]:
+        params = {"cursor": cursor} if cursor else {}
+        result, _ = await self._post("resources/list", params)
         return result.get("resources", [])
 
-    async def list_prompts(self) -> List[Dict[str, Any]]:
-        """List available prompts on the server."""
-        result = await self._post("prompts/list", {})
+    async def list_resource_templates(
+        self, cursor: str | None = None
+    ) -> list[dict[str, Any]]:
+        params = {"cursor": cursor} if cursor else {}
+        result, _ = await self._post("resources/templates/list", params)
+        return result.get("resourceTemplates", [])
+
+    async def list_prompts(self, cursor: str | None = None) -> list[dict[str, Any]]:
+        params = {"cursor": cursor} if cursor else {}
+        result, _ = await self._post("prompts/list", params)
         return result.get("prompts", [])
 
     async def call_tool(
-        self, name: str, arguments: Dict[str, Any] = None
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        progress_token: str | int | None = None,
     ) -> ToolResult:
-        """
-        Call a tool on the server.
-
-        Args:
-            name: Tool name
-            arguments: Tool arguments
-
-        Returns:
-            ToolResult with content and optional error flag
-        """
-        arguments = arguments or {}
-        result = await self._post(
-            "tools/call",
-            {
-                "name": name,
-                "arguments": arguments,
-            },
+        params: dict[str, Any] = {"name": name, "arguments": arguments or {}}
+        if progress_token is not None:
+            params["_meta"] = {"progressToken": progress_token}
+        result, notifications = await self._post("tools/call", params)
+        return ToolResult(
+            content=result.get("content", []),
+            is_error=bool(result.get("isError", False)),
+            structured_content=result.get("structuredContent"),
+            notifications=notifications,
         )
 
-        content = result.get("content", [])
-        is_error = result.get("isError", False)
-
-        return ToolResult(content=content, is_error=is_error)
-
     async def read_resource(self, uri: str) -> ResourceContent:
-        """
-        Read a resource from the server.
-
-        Args:
-            uri: Resource URI
-
-        Returns:
-            ResourceContent with the resource data
-        """
-        result = await self._post("resources/read", {"uri": uri})
-
+        result, _ = await self._post("resources/read", {"uri": uri})
         contents = result.get("contents", [])
         if not contents:
             raise ValueError(f"No content returned for resource: {uri}")
-
         content = contents[0]
         return ResourceContent(
             uri=content.get("uri", uri),
@@ -195,105 +281,73 @@ class MCPClient:
             blob=content.get("blob"),
         )
 
-    async def get_prompt(self, name: str, arguments: Dict[str, Any] = None) -> str:
-        """
-        Get a rendered prompt from the server.
-
-        Args:
-            name: Prompt name
-            arguments: Prompt arguments
-
-        Returns:
-            Rendered prompt text
-        """
-        arguments = arguments or {}
-        result = await self._post(
-            "prompts/get",
-            {
-                "name": name,
-                "arguments": arguments,
-            },
+    async def get_prompt(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> str:
+        result, _ = await self._post(
+            "prompts/get", {"name": name, "arguments": arguments or {}}
         )
-
         messages = result.get("messages", [])
         if not messages:
             return ""
-
-        # Return content of first message
-        first = messages[0]
-        content = first.get("content", {})
-        if content.get("type") == "text":
+        content = messages[0].get("content", {})
+        if isinstance(content, dict) and content.get("type") == "text":
             return content.get("text", "")
-
         return str(content)
 
-    async def initialize(self) -> Dict[str, Any]:
-        """
-        Initialize the MCP session.
-
-        Returns server manifest.
-        """
-        result = await self._post(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "gobstopper-mcp-client",
-                    "version": "0.1.0",
-                },
-            },
+    async def complete(
+        self, ref: dict[str, Any], argument: dict[str, str]
+    ) -> dict[str, Any]:
+        result, _ = await self._post(
+            "completion/complete", {"ref": ref, "argument": argument}
         )
+        return result.get("completion", {})
 
-        self._session_id = result.get("sessionId")
-        return result
+    async def close(self) -> None:
+        """Close an active Streamable HTTP session via ``DELETE``."""
+        if not self._session_id:
+            return
+        headers = self._build_headers("session/close")
+        headers.pop("Content-Type", None)
+        try:
+            await asyncio.to_thread(self._sync_request, "DELETE", None, headers)
+        finally:
+            self._session_id = None
 
 
 class MCPToolProxy:
-    """
-    A proxy that wraps an MCP tool for local use.
+    """Callable proxy wrapping a remote MCP tool."""
 
-    Provides a callable interface to an MCP tool on a remote server.
-
-    Example:
-        client = MCPClient("http://localhost:9000")
-
-        search = MCPToolProxy(client, "search")
-        result = await search(query="hello", limit=10)
-    """
-
-    def __init__(self, client: MCPClient, tool_name: str):
+    def __init__(self, client: MCPClient, tool_name: str) -> None:
         self.client = client
         self.tool_name = tool_name
 
-    async def __call__(self, **kwargs) -> ToolResult:
-        """Call the remote tool."""
+    async def __call__(self, **kwargs: Any) -> ToolResult:
         return await self.client.call_tool(self.tool_name, kwargs)
 
 
 class MCPResourceProxy:
-    """
-    A proxy that wraps an MCP resource for local use.
+    """Proxy wrapping a remote MCP resource."""
 
-    Provides a property-like interface to an MCP resource on a remote server.
-
-    Example:
-        client = MCPClient("http://localhost:9000")
-
-        config = MCPResourceProxy(client, "config://app")
-        data = await config.read()
-    """
-
-    def __init__(self, client: MCPClient, uri: str):
+    def __init__(self, client: MCPClient, uri: str) -> None:
         self.client = client
         self.uri = uri
 
     async def read(self) -> Any:
-        """Read the remote resource."""
         content = await self.client.read_resource(self.uri)
         if content.text:
             try:
-                return json.loads(content.text)
-            except json.JSONDecodeError:
+                return _JSON_DEC.decode(content.text)
+            except Exception:
                 return content.text
-        return None
+        return content.blob
+
+
+__all__ = [
+    "ToolResult",
+    "ResourceContent",
+    "PromptMessage",
+    "MCPClient",
+    "MCPToolProxy",
+    "MCPResourceProxy",
+]
