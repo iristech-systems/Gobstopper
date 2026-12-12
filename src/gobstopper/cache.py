@@ -1,16 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
-import json
+import inspect
 import os
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Any, Awaitable, Callable, Protocol
+
+import msgspec
 
 
 def _json_default(value: Any) -> str:
     return str(value)
+
+
+_CACHE_JSON_ENC = msgspec.json.Encoder(enc_hook=_json_default)
+_CACHE_JSON_DEC = msgspec.json.Decoder()
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -51,10 +59,11 @@ class CacheStore(Protocol):
 
 
 class MemoryCacheStore(CacheStore):
-    """In-process L1 cache store with TTL and optional stale window."""
+    """Bounded LRU in-process L1 cache store with TTL and optional stale window."""
 
-    def __init__(self) -> None:
-        self._data: dict[str, CacheEntry] = {}
+    def __init__(self, max_entries: int = 50_000) -> None:
+        self._data: OrderedDict[str, CacheEntry] = OrderedDict()
+        self.max_entries = max(1, int(max_entries))
 
     @staticmethod
     def _now() -> float:
@@ -73,9 +82,11 @@ class MemoryCacheStore(CacheStore):
 
         now = self._now()
         if self._is_fresh(entry, now):
+            self._data.move_to_end(key)
             return entry
 
         if allow_stale and self._is_servable_stale(entry, now):
+            self._data.move_to_end(key)
             return entry
 
         # Keep stale-servable entries in store for possible SWR reads.
@@ -101,6 +112,17 @@ class MemoryCacheStore(CacheStore):
             if stale_until < expires_at:
                 stale_until = expires_at
 
+        if key not in self._data and len(self._data) >= self.max_entries:
+            # Evict expired entries first, then oldest LRU entries
+            expired = [
+                k for k, e in self._data.items()
+                if not self._is_fresh(e, now) and not self._is_servable_stale(e, now)
+            ]
+            for k in expired:
+                self._data.pop(k, None)
+            while len(self._data) >= self.max_entries:
+                self._data.popitem(last=False)
+
         self._data[key] = CacheEntry(
             value=value,
             expires_at=expires_at,
@@ -108,6 +130,7 @@ class MemoryCacheStore(CacheStore):
             version_token=version_token,
             meta=meta or {},
         )
+        self._data.move_to_end(key)
 
     def delete(self, key: str) -> None:
         self._data.pop(key, None)
@@ -197,11 +220,11 @@ class SurrealCacheStore(CacheStore):
         value_raw = row.get("value_json", "null")
         meta_raw = row.get("meta_json", "{}")
         try:
-            value = json.loads(value_raw)
+            value = _CACHE_JSON_DEC.decode(value_raw)
         except Exception:
             value = value_raw
         try:
-            meta = json.loads(meta_raw)
+            meta = _CACHE_JSON_DEC.decode(meta_raw)
             if not isinstance(meta, dict):
                 meta = {}
         except Exception:
@@ -298,11 +321,11 @@ class SurrealCacheStore(CacheStore):
 
             data = {
                 "key": key,
-                "value_json": json.dumps(value, default=_json_default),
+                "value_json": _CACHE_JSON_ENC.encode(value).decode("utf-8"),
                 "expires_at": expires_at,
                 "stale_until": stale_until,
                 "version_token": version_token,
-                "meta_json": json.dumps(meta or {}, default=_json_default),
+                "meta_json": _CACHE_JSON_ENC.encode(meta or {}).decode("utf-8"),
                 "updated_at": now,
             }
             client.query(
@@ -337,6 +360,95 @@ class SurrealCacheStore(CacheStore):
         return removed
 
 
+class AsyncRedisCacheStore:
+    """Async Redis/Valkey L2 cache store for multi-worker & multi-pod deployments.
+
+    Uses ``msgspec.json`` serialization and non-blocking ``SCAN`` for prefix
+    invalidation. Accepts any ``redis.asyncio.Redis``-compatible client.
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        *,
+        key_prefix: str = "gobstopper:cache:",
+    ) -> None:
+        self.client = client
+        self.key_prefix = key_prefix
+
+    def _k(self, key: str) -> str:
+        return f"{self.key_prefix}{key}"
+
+    async def get(self, key: str, *, allow_stale: bool = False) -> CacheEntry | None:
+        raw = await self.client.get(self._k(key))
+        if not raw:
+            return None
+        try:
+            doc = _CACHE_JSON_DEC.decode(raw)
+        except Exception:
+            return None
+        if not isinstance(doc, dict):
+            return None
+        entry = CacheEntry(
+            value=doc.get("value"),
+            expires_at=float(doc.get("expires_at") or 0.0),
+            stale_until=(
+                float(doc["stale_until"]) if doc.get("stale_until") is not None else None
+            ),
+            version_token=doc.get("version_token"),
+            meta=doc.get("meta") if isinstance(doc.get("meta"), dict) else {},
+        )
+        now = time.time()
+        if now <= entry.expires_at:
+            return entry
+        if allow_stale and entry.stale_until is not None and now <= entry.stale_until:
+            return entry
+        return None
+
+    async def set(
+        self,
+        key: str,
+        value: Any,
+        *,
+        ttl: float,
+        stale_ttl: float | None = None,
+        version_token: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        now = time.time()
+        expires_at = now + max(0.0, ttl)
+        stale_until = None
+        if stale_ttl is not None:
+            stale_until = max(expires_at, now + max(0.0, stale_ttl))
+        effective_ttl = max(1, int((stale_until or expires_at) - now) + 1)
+        payload = _CACHE_JSON_ENC.encode(
+            {
+                "value": value,
+                "expires_at": expires_at,
+                "stale_until": stale_until,
+                "version_token": version_token,
+                "meta": meta or {},
+            }
+        )
+        await self.client.set(self._k(key), payload, ex=effective_ttl)
+
+    async def delete(self, key: str) -> None:
+        await self.client.delete(self._k(key))
+
+    async def invalidate_prefix(self, prefix: str) -> int:
+        pattern = f"{self.key_prefix}{prefix}*"
+        removed = 0
+        cursor = 0
+        while True:
+            cursor, keys = await self.client.scan(cursor=cursor, match=pattern, count=200)
+            if keys:
+                await self.client.delete(*keys)
+                removed += len(keys)
+            if cursor == 0 or cursor == "0" or cursor == b"0":
+                break
+        return removed
+
+
 @dataclass(slots=True)
 class CacheFacade:
     """Multi-tier cache facade (L1 memory + optional L2 store).
@@ -354,6 +466,7 @@ class CacheFacade:
     namespace_versions: dict[str, int] = field(default_factory=dict)
     _singleflight_lock: threading.Lock = field(default_factory=threading.Lock)
     _singleflight_events: dict[str, threading.Event] = field(default_factory=dict)
+    _async_singleflight: dict[str, asyncio.Event] = field(default_factory=dict)
     l2_failure_count: int = 0
 
     def _version_token(self, namespace: str) -> str:
@@ -379,8 +492,8 @@ class CacheFacade:
             "auth_scope": auth_scope,
             "cacheability": cacheability,
         }
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        raw = msgspec.json.encode(payload, order="sorted", enc_hook=_json_default)
+        digest = hashlib.sha256(raw).hexdigest()[:16]
         return f"{namespace}:{self._version_token(namespace)}:{digest}"
 
     def get(self, key: str, *, allow_stale: bool = False) -> Any | None:
@@ -586,6 +699,177 @@ class CacheFacade:
             meta=meta,
         )
         return value
+
+    # ------------------------------------------------------------------
+    # Non-blocking async API (never stalls the RSGI asyncio event loop)
+    # ------------------------------------------------------------------
+
+    async def _call_l2(self, method_name: str, *args, **kwargs) -> Any:
+        fn = getattr(self.l2, method_name)
+        if inspect.iscoroutinefunction(fn):
+            return await fn(*args, **kwargs)
+        res = await asyncio.to_thread(fn, *args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
+    async def _async_get_entry(self, key: str, *, allow_stale: bool = False) -> CacheEntry | None:
+        l1_hit = self.l1.get(key, allow_stale=allow_stale)
+        if l1_hit is not None:
+            return l1_hit
+
+        if self.cache_l2_enabled and self.l2 is not None:
+            try:
+                l2_hit = await self._call_l2("get", key, allow_stale=allow_stale)
+            except Exception:
+                self.l2_failure_count += 1
+                return None
+            if l2_hit is not None:
+                now = time.time()
+                ttl_remaining = max(0.0, l2_hit.expires_at - now)
+                stale_remaining = (
+                    max(0.0, l2_hit.stale_until - now)
+                    if l2_hit.stale_until is not None
+                    else None
+                )
+                self.l1.set(
+                    key,
+                    l2_hit.value,
+                    ttl=ttl_remaining,
+                    stale_ttl=stale_remaining,
+                    version_token=l2_hit.version_token,
+                    meta=l2_hit.meta,
+                )
+                return l2_hit
+        return None
+
+    async def async_get(self, key: str, *, allow_stale: bool = False) -> Any | None:
+        if not self.cache_enabled:
+            return None
+        hit = await self._async_get_entry(key, allow_stale=allow_stale and self.cache_swr_enabled)
+        return hit.value if hit is not None else None
+
+    async def async_set(
+        self,
+        key: str,
+        value: Any,
+        *,
+        ttl: float,
+        stale_ttl: float | None = None,
+        version_token: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        if not self.cache_enabled:
+            return
+        self.l1.set(
+            key, value, ttl=ttl, stale_ttl=stale_ttl, version_token=version_token, meta=meta
+        )
+        if self.cache_l2_enabled and self.l2 is not None:
+            try:
+                await self._call_l2(
+                    "set",
+                    key,
+                    value,
+                    ttl=ttl,
+                    stale_ttl=stale_ttl,
+                    version_token=version_token,
+                    meta=meta,
+                )
+            except Exception:
+                self.l2_failure_count += 1
+
+    async def async_delete(self, key: str) -> None:
+        self.l1.delete(key)
+        if self.cache_l2_enabled and self.l2 is not None:
+            try:
+                await self._call_l2("delete", key)
+            except Exception:
+                self.l2_failure_count += 1
+
+    async def async_invalidate_prefix(self, prefix: str) -> int:
+        removed = self.l1.invalidate_prefix(prefix)
+        if self.cache_l2_enabled and self.l2 is not None:
+            try:
+                removed += int(await self._call_l2("invalidate_prefix", prefix))
+            except Exception:
+                self.l2_failure_count += 1
+        return removed
+
+    async def async_get_or_set(
+        self,
+        key: str,
+        loader: Callable[[], Any | Awaitable[Any]],
+        *,
+        ttl: float,
+        stale_ttl: float | None = None,
+        version_token: str | None = None,
+        meta: dict[str, Any] | None = None,
+        singleflight_timeout: float = 5.0,
+    ) -> Any:
+        """Non-blocking singleflight + SWR get_or_set safe for async RSGI handlers."""
+        async def _invoke() -> Any:
+            res = loader()
+            if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
+                return await res
+            return res
+
+        if not self.cache_enabled:
+            return await _invoke()
+
+        now = time.time()
+        entry = await self._async_get_entry(key, allow_stale=self.cache_swr_enabled)
+        if entry is not None:
+            if now <= entry.expires_at:
+                return entry.value
+            if self.cache_swr_enabled:
+                if key not in self._async_singleflight:
+                    evt = asyncio.Event()
+                    self._async_singleflight[key] = evt
+
+                    async def _bg_refresh() -> None:
+                        try:
+                            val = await _invoke()
+                            await self.async_set(
+                                key, val, ttl=ttl, stale_ttl=stale_ttl,
+                                version_token=version_token, meta=meta,
+                            )
+                        finally:
+                            evt.set()
+                            if self._async_singleflight.get(key) is evt:
+                                self._async_singleflight.pop(key, None)
+
+                    asyncio.create_task(_bg_refresh())
+                return entry.value
+
+        existing_evt = self._async_singleflight.get(key)
+        if existing_evt is None:
+            evt = asyncio.Event()
+            self._async_singleflight[key] = evt
+            try:
+                val = await _invoke()
+                await self.async_set(
+                    key, val, ttl=ttl, stale_ttl=stale_ttl,
+                    version_token=version_token, meta=meta,
+                )
+                return val
+            finally:
+                evt.set()
+                if self._async_singleflight.get(key) is evt:
+                    self._async_singleflight.pop(key, None)
+
+        try:
+            await asyncio.wait_for(existing_evt.wait(), timeout=max(0.0, singleflight_timeout))
+        except asyncio.TimeoutError:
+            pass
+        after_wait = await self.async_get(key, allow_stale=self.cache_swr_enabled)
+        if after_wait is not None:
+            return after_wait
+
+        val = await _invoke()
+        await self.async_set(
+            key, val, ttl=ttl, stale_ttl=stale_ttl, version_token=version_token, meta=meta
+        )
+        return val
 
     def handle_eda_event(self, topic: str, payload: dict[str, Any] | None = None) -> int | str | None:
         """Apply cache invalidation policy from EDA events.

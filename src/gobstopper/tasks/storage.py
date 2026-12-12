@@ -51,11 +51,14 @@ Note:
     The database file is created lazily on first use.
 """
 
-import json
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional, Union
 import msgspec
+
+_TASK_JSON_ENC = msgspec.json.Encoder()
+_TASK_JSON_DEC = msgspec.json.Decoder()
 
 from .models import TaskInfo, TaskStatus, TaskPriority
 
@@ -150,6 +153,7 @@ class TaskStorage:
 
         self.db_path = Path(db_path)
         self.connection = None  # Lazy connection; do not touch DB until first use
+        self._lock = threading.RLock()
 
     def _init_database(self):
         """Initialize database connection, schema, and indexes.
@@ -306,16 +310,18 @@ class TaskStorage:
 
         task_dict["priority"] = task_info.priority.value
         task_dict["status"] = task_info.status.value
-        task_dict["args"] = json.dumps(task_dict["args"])
-        task_dict["kwargs"] = json.dumps(task_dict["kwargs"])
-        task_dict["result"] = json.dumps(task_dict["result"])
+        task_dict["args"] = _TASK_JSON_ENC.encode(task_dict["args"]).decode("utf-8")
+        task_dict["kwargs"] = _TASK_JSON_ENC.encode(task_dict["kwargs"]).decode("utf-8")
+        task_dict["result"] = _TASK_JSON_ENC.encode(task_dict["result"]).decode("utf-8")
 
         values_tuple = tuple(task_dict.values())
 
         # Use explicit INSERT with ON CONFLICT to properly update all columns
         # INSERT OR REPLACE was not updating columns correctly in DuckDB
-        self.connection.execute(
-            """
+        with self._lock:
+            self._init_database()
+            self.connection.execute(
+                """
             INSERT INTO tasks (
                 id, name, category, priority, status, created_at, started_at, completed_at,
                 elapsed_seconds, result, error, retry_count, max_retries,
@@ -350,10 +356,9 @@ class TaskStorage:
                 progress = EXCLUDED.progress,
                 progress_message = EXCLUDED.progress_message
         """,
-            values_tuple,
-        )
-        # Explicitly commit the transaction to ensure changes are persisted
-        self.connection.commit()
+                values_tuple,
+            )
+            self.connection.commit()
 
     def get_task(self, task_id: str) -> Optional[TaskInfo]:
         """Retrieve a single task by its unique ID.
@@ -379,10 +384,11 @@ class TaskStorage:
         Note:
             Returns None rather than raising an exception if task doesn't exist.
         """
-        self._init_database()
-        result = self.connection.execute(
-            "SELECT * FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
+        with self._lock:
+            self._init_database()
+            result = self.connection.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
 
         return self._row_to_task_info(result) if result else None
 
@@ -458,16 +464,19 @@ class TaskStorage:
         query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
 
-        results = self.connection.execute(query, params).fetchall()
+        with self._lock:
+            self._init_database()
+            results = self.connection.execute(query, params).fetchall()
         return [self._row_to_task_info(row) for row in results]
 
     def get_task_by_idempotency_key(self, idempotency_key: str) -> Optional[TaskInfo]:
         """Return most recent task matching idempotency key."""
-        self._init_database()
-        row = self.connection.execute(
-            "SELECT * FROM tasks WHERE idempotency_key = ? ORDER BY created_at DESC LIMIT 1",
-            (idempotency_key,),
-        ).fetchone()
+        with self._lock:
+            self._init_database()
+            row = self.connection.execute(
+                "SELECT * FROM tasks WHERE idempotency_key = ? ORDER BY created_at DESC LIMIT 1",
+                (idempotency_key,),
+            ).fetchone()
         return self._row_to_task_info(row) if row else None
 
     def claim_next(
@@ -478,14 +487,15 @@ class TaskStorage:
         lease_seconds: int,
     ) -> Optional[TaskInfo]:
         """Claim the next ready task for a worker lease window."""
-        self._init_database()
-        now_iso = now.isoformat()
-        lease_expires = (now + timedelta(seconds=lease_seconds)).isoformat()
+        with self._lock:
+            self._init_database()
+            now_iso = now.isoformat()
+            lease_expires = (now + timedelta(seconds=lease_seconds)).isoformat()
 
-        self.connection.execute("BEGIN TRANSACTION")
-        try:
-            row = self.connection.execute(
-                """
+            self.connection.execute("BEGIN TRANSACTION")
+            try:
+                row = self.connection.execute(
+                    """
                 SELECT id
                 FROM tasks
                 WHERE category = ?
@@ -498,16 +508,16 @@ class TaskStorage:
                          created_at ASC
                 LIMIT 1
                 """,
-                (category, now_iso, now_iso, now_iso),
-            ).fetchone()
+                    (category, now_iso, now_iso, now_iso),
+                ).fetchone()
 
-            if not row:
-                self.connection.execute("COMMIT")
-                return None
+                if not row:
+                    self.connection.execute("COMMIT")
+                    return None
 
-            task_id = row[0]
-            self.connection.execute(
-                """
+                task_id = row[0]
+                self.connection.execute(
+                    """
                 UPDATE tasks
                 SET status = 'started',
                     attempt = COALESCE(attempt, 0) + 1,
@@ -521,27 +531,27 @@ class TaskStorage:
                   AND status IN ('pending', 'retry')
                   AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
                 """,
-                (
-                    worker_id,
-                    lease_expires,
-                    now_iso,
-                    now_iso,
-                    now_iso,
-                    task_id,
-                    now_iso,
-                ),
-            )
+                    (
+                        worker_id,
+                        lease_expires,
+                        now_iso,
+                        now_iso,
+                        now_iso,
+                        task_id,
+                        now_iso,
+                    ),
+                )
 
-            claimed = self.connection.execute(
-                "SELECT * FROM tasks WHERE id = ? AND lease_owner = ?",
-                (task_id, worker_id),
-            ).fetchone()
+                claimed = self.connection.execute(
+                    "SELECT * FROM tasks WHERE id = ? AND lease_owner = ?",
+                    (task_id, worker_id),
+                ).fetchone()
 
-            self.connection.execute("COMMIT")
-            return self._row_to_task_info(claimed) if claimed else None
-        except Exception:
-            self.connection.execute("ROLLBACK")
-            raise
+                self.connection.execute("COMMIT")
+                return self._row_to_task_info(claimed) if claimed else None
+            except Exception:
+                self.connection.execute("ROLLBACK")
+                raise
 
     def renew_lease(
         self,
@@ -657,6 +667,7 @@ class TaskStorage:
         """,
             (cutoff_date.isoformat(),),
         )
+        self.connection.commit()
 
         return result.rowcount
 
@@ -706,7 +717,7 @@ class TaskStorage:
             started_at=_parse_datetime(row[6]),
             completed_at=_parse_datetime(row[7]),
             elapsed_seconds=row[8] or 0.0,
-            result=json.loads(row[9]) if row[9] else None,
+            result=_TASK_JSON_DEC.decode(row[9]) if row[9] else None,
             error=row[10],
             retry_count=row[11],
             max_retries=row[12],
@@ -719,8 +730,8 @@ class TaskStorage:
             lease_expires_at=_parse_datetime(row[19]),
             claimed_at=_parse_datetime(row[20]),
             last_heartbeat_at=_parse_datetime(row[21]),
-            args=tuple(json.loads(row[22])) if row[22] else (),
-            kwargs=json.loads(row[23]) if row[23] else {},
+            args=tuple(_TASK_JSON_DEC.decode(row[22])) if row[22] else (),
+            kwargs=_TASK_JSON_DEC.decode(row[23]) if row[23] else {},
             progress=row[24] or 0.0,
             progress_message=row[25] or "",
         )

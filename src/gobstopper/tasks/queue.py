@@ -68,6 +68,7 @@ Note:
 """
 
 import asyncio
+import inspect
 import os
 import uuid
 from collections import defaultdict
@@ -401,6 +402,23 @@ class TaskQueue:
                     self._storage = NoopStorage()
         return self._storage
 
+    @property
+    def _is_distributed_storage(self) -> bool:
+        """True if the active storage backend supports multi-worker concurrent access."""
+        return bool(getattr(self.storage, "is_distributed", False))
+
+    async def _run_storage(self, fn: Callable, *args, **kwargs):
+        """Run async storage coroutines directly or offload sync storage to a worker thread."""
+        storage = self.storage
+        if isinstance(storage, NoopStorage):
+            return fn(*args, **kwargs)
+        if inspect.iscoroutinefunction(fn):
+            return await fn(*args, **kwargs)
+        result = await asyncio.to_thread(fn, *args, **kwargs)
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
     def register_task(self, name: str, category: str = "default"):
         """Decorator to register a task function with the queue.
 
@@ -534,9 +552,14 @@ class TaskQueue:
                 "TaskQueue is disabled. Set GOBSTOPPER_TASKS_ENABLED=1 to enable."
             )
 
-        # Check if we should queue tasks in this process
-        # Only the main worker should interact with DuckDB to avoid lock conflicts
-        if not skip_worker_check and not should_run_background_workers():
+        # Check if we should queue tasks in this process.
+        # Local DuckDB storage only allows worker 0 to write, whereas distributed
+        # backends (e.g. PostgresTaskStorage) are safe from every worker.
+        if (
+            not skip_worker_check
+            and not self._is_distributed_storage
+            and not should_run_background_workers()
+        ):
             raise RuntimeError(
                 "Cannot queue tasks from non-main worker process due to DuckDB concurrency limitations. "
                 "Tasks can only be queued from: 1) The main worker (worker ID 0), "
@@ -548,7 +571,9 @@ class TaskQueue:
             raise ValueError(f"Task '{name}' not registered")
 
         if idempotency_key:
-            existing = self.storage.get_task_by_idempotency_key(idempotency_key)
+            existing = await self._run_storage(
+                self.storage.get_task_by_idempotency_key, idempotency_key
+            )
             if existing is not None:
                 return existing.id
 
@@ -574,7 +599,7 @@ class TaskQueue:
             kwargs=kwargs,
         )
 
-        self.storage.save_task(task_info)
+        await self._run_storage(self.storage.save_task, task_info)
         return task_info.id
 
     async def get_task_info(self, task_id: str) -> Optional[TaskInfo]:
@@ -624,8 +649,8 @@ class TaskQueue:
         if task_id in self.running_tasks:
             return self.running_tasks[task_id]
 
-        # Check storage
-        return self.storage.get_task(task_id)
+        # Check storage (offloaded to avoid blocking the event loop)
+        return await self._run_storage(self.storage.get_task, task_id)
 
     async def cancel_task(self, task_id: str) -> bool:
         """Cancel a pending task before execution.
@@ -671,7 +696,7 @@ class TaskQueue:
             task_info.status = TaskStatus.CANCELLED
             task_info.completed_at = datetime.now()
             task_info.next_attempt_at = None
-            self.storage.save_task(task_info)
+            await self._run_storage(self.storage.save_task, task_info)
             return True
 
         return False
@@ -734,7 +759,7 @@ class TaskQueue:
         task_info.claimed_at = None
         task_info.last_heartbeat_at = None
 
-        self.storage.save_task(task_info)
+        await self._run_storage(self.storage.save_task, task_info)
         return True
 
     async def get_task_stats(self) -> dict:
@@ -783,7 +808,7 @@ class TaskQueue:
                 "running": 0,
                 "queued": 0,
             }
-        all_tasks = self.storage.get_tasks(limit=1000)  # Get recent tasks
+        all_tasks = await self._run_storage(self.storage.get_tasks, limit=1000)  # Get recent tasks
 
         stats = {
             "total": len(all_tasks),
@@ -816,7 +841,9 @@ class TaskQueue:
             return
 
         # Reclaim orphaned STARTED tasks whose leases have expired.
-        self.storage.reclaim_expired_leases(datetime.now(), limit=1000)
+        await self._run_storage(
+            self.storage.reclaim_expired_leases, datetime.now(), limit=1000
+        )
 
     async def start_workers(
         self,
@@ -862,7 +889,11 @@ class TaskQueue:
         if not self.enabled:
             return
 
-        if not skip_worker_check and not should_run_background_workers():
+        if (
+            not skip_worker_check
+            and not self._is_distributed_storage
+            and not should_run_background_workers()
+        ):
             from loguru import logger
 
             logger.info(
@@ -957,7 +988,8 @@ class TaskQueue:
 
         while not self.shutdown_event.is_set():
             try:
-                task_info = self.storage.claim_next(
+                task_info = await self._run_storage(
+                    self.storage.claim_next,
                     category,
                     worker_token,
                     datetime.now(),
@@ -1032,7 +1064,7 @@ class TaskQueue:
             task_info.status = TaskStatus.FAILED
             task_info.error = f"Task function '{task_info.name}' not found"
             task_info.completed_at = datetime.now()
-            self.storage.save_task(task_info)
+            await self._run_storage(self.storage.save_task, task_info)
             return
 
         self.running_tasks[task_info.id] = task_info
@@ -1042,7 +1074,8 @@ class TaskQueue:
         async def _heartbeat_loop():
             while not stop_heartbeat.is_set():
                 await asyncio.sleep(max(1, lease_seconds // 3))
-                self.storage.renew_lease(
+                await self._run_storage(
+                    self.storage.renew_lease,
                     task_info.id,
                     worker_token,
                     datetime.now(),
@@ -1109,6 +1142,6 @@ class TaskQueue:
             await asyncio.gather(heartbeat_task, return_exceptions=True)
             # Save to storage BEFORE removing from running_tasks to avoid race condition
             # where get_task_info() checks running_tasks (not found) then storage (not yet saved)
-            self.storage.save_task(task_info)
+            await self._run_storage(self.storage.save_task, task_info)
             if task_info.id in self.running_tasks:
                 del self.running_tasks[task_info.id]

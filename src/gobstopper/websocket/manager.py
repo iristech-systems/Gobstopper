@@ -113,10 +113,61 @@ See Also:
     :mod:`gobstopper.core.app`: Main Gobstopper application for routing
 """
 
+import asyncio
+import inspect
 from collections import defaultdict
-from typing import Dict, Set
+from typing import Any, Callable, Dict, Optional, Set
+
+import msgspec
 
 from .connection import WebSocket
+
+_WS_BROKER_ENC = msgspec.json.Encoder()
+_WS_BROKER_DEC = msgspec.json.Decoder()
+
+
+class RedisPubSubBroker:
+    """Multi-worker WebSocket broadcast broker backed by Redis Pub/Sub."""
+
+    def __init__(self, redis_client: Any, *, channel: str = "gobstopper:ws:broadcast"):
+        self.redis = redis_client
+        self.channel = channel
+        self._listener_task: Optional[asyncio.Task] = None
+
+    async def publish(self, room: Optional[str], message: str) -> None:
+        payload = _WS_BROKER_ENC.encode({"room": room, "message": message})
+        await self.redis.publish(self.channel, payload)
+
+    async def start(self, on_message: Callable[[Optional[str], str], Any]) -> None:
+        pubsub = self.redis.pubsub()
+        await pubsub.subscribe(self.channel)
+
+        async def _listen():
+            try:
+                async for item in pubsub.listen():
+                    if not isinstance(item, dict) or item.get("type") != "message":
+                        continue
+                    raw = item.get("data")
+                    if not raw:
+                        continue
+                    try:
+                        evt = _WS_BROKER_DEC.decode(raw)
+                        res = on_message(evt.get("room"), evt.get("message", ""))
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:
+                        continue
+            except asyncio.CancelledError:
+                await pubsub.unsubscribe(self.channel)
+                raise
+
+        self._listener_task = asyncio.create_task(_listen())
+
+    async def stop(self) -> None:
+        if self._listener_task is not None:
+            self._listener_task.cancel()
+            await asyncio.gather(self._listener_task, return_exceptions=True)
+            self._listener_task = None
 
 
 class WebSocketManager:
@@ -246,6 +297,28 @@ class WebSocketManager:
         """
         self.connections: Dict[str, WebSocket] = {}
         self.rooms: Dict[str, Set[str]] = defaultdict(set)
+        self._broker: Any = None
+
+    def attach_broker(self, broker: Any) -> None:
+        """Attach a cross-worker pub/sub broker (e.g. ``RedisPubSubBroker``)."""
+        self._broker = broker
+
+    async def start_broker(self) -> None:
+        """Start listening on the attached cross-worker pub/sub broker."""
+        if self._broker is None:
+            return
+
+        async def _dispatch(room: Optional[str], message: str) -> None:
+            if room is None:
+                await self.broadcast_local_all(message)
+            else:
+                await self.broadcast_local_room(room, message)
+
+        await self._broker.start(_dispatch)
+
+    async def stop_broker(self) -> None:
+        if self._broker is not None:
+            await self._broker.stop()
     
     def add_connection(self, connection_id: str, websocket: WebSocket):
         """Register a new WebSocket connection with the manager.
@@ -362,9 +435,14 @@ class WebSocketManager:
             :meth:`leave_room`: Remove from specific room only
         """
         if connection_id in self.connections:
-            # Remove from all rooms
-            for room_connections in self.rooms.values():
+            # Remove from all rooms and prune empty rooms to prevent memory leaks
+            empty_rooms = []
+            for room_name, room_connections in self.rooms.items():
                 room_connections.discard(connection_id)
+                if not room_connections:
+                    empty_rooms.append(room_name)
+            for room_name in empty_rooms:
+                self.rooms.pop(room_name, None)
 
             # Remove connection
             del self.connections[connection_id]
@@ -518,187 +596,56 @@ class WebSocketManager:
         """
         if room in self.rooms:
             self.rooms[room].discard(connection_id)
+            if not self.rooms[room]:
+                self.rooms.pop(room, None)
     
+    async def broadcast_local_room(self, room: str, message: str):
+        """Broadcast to connections in *room* held by this worker process."""
+        if room not in self.rooms:
+            return
+        member_ids = list(self.rooms[room])
+        targets = [
+            (cid, self.connections[cid])
+            for cid in member_ids
+            if cid in self.connections
+        ]
+        if not targets:
+            return
+
+        results = await asyncio.gather(
+            *(ws.send_text(message) for _, ws in targets),
+            return_exceptions=True,
+        )
+        for (cid, _), res in zip(targets, results):
+            if isinstance(res, Exception):
+                self.remove_connection(cid)
+
+    async def broadcast_local_all(self, message: str):
+        """Broadcast to all connections held by this worker process."""
+        targets = list(self.connections.items())
+        if not targets:
+            return
+        results = await asyncio.gather(
+            *(ws.send_text(message) for _, ws in targets),
+            return_exceptions=True,
+        )
+        for (cid, _), res in zip(targets, results):
+            if isinstance(res, Exception):
+                self.remove_connection(cid)
+
     async def broadcast_to_room(self, room: str, message: str):
-        """Broadcast text message to all connections in a specific room.
+        """Broadcast to *room* across all workers if a broker is attached, else locally."""
+        if self._broker is not None:
+            await self._broker.publish(room, message)
+            return
+        await self.broadcast_local_room(room, message)
 
-        Sends the same text message to every connection currently in the specified
-        room. Failed sends (due to closed connections) automatically trigger cleanup
-        of that connection from the manager.
-
-        This is an async operation that sends messages sequentially to each connection
-        in the room. For better performance with large rooms, consider implementing
-        parallel sends with asyncio.gather().
-
-        Args:
-            room: Name of the room to broadcast to.
-            message: Text message to send to all room members. Must be a string.
-
-        Examples:
-            Simple room broadcast:
-
-            >>> await manager.broadcast_to_room("lobby", "Welcome everyone!")
-
-            Chat message broadcasting:
-
-            >>> @app.websocket("/chat/<room>")
-            >>> async def chat_handler(websocket, room):
-            ...     conn_id = str(uuid.uuid4())
-            ...     await websocket.accept()
-            ...     manager.add_connection(conn_id, websocket)
-            ...     manager.join_room(conn_id, room)
-            ...
-            ...     while True:
-            ...         msg = await websocket.receive()
-            ...         if msg.type == "text":
-            ...             # Broadcast to everyone in room
-            ...             await manager.broadcast_to_room(
-            ...                 room,
-            ...                 f"{conn_id[:8]}: {msg.data}"
-            ...             )
-
-            JSON broadcast:
-
-            >>> import json
-            >>> data = {"type": "update", "value": 42}
-            >>> await manager.broadcast_to_room(
-            ...     "notifications",
-            ...     json.dumps(data)
-            ... )
-
-            Notify room about events:
-
-            >>> async def notify_room_event(room: str, event: str, data: dict):
-            ...     message = json.dumps({
-            ...         "event": event,
-            ...         "data": data,
-            ...         "timestamp": time.time()
-            ...     })
-            ...     await manager.broadcast_to_room(room, message)
-
-            System announcements:
-
-            >>> async def system_announce(room: str, announcement: str):
-            ...     await manager.broadcast_to_room(
-            ...         room,
-            ...         f"[SYSTEM] {announcement}"
-            ...     )
-
-            Multiple room broadcast:
-
-            >>> async def broadcast_to_multiple_rooms(rooms: list, message: str):
-            ...     for room in rooms:
-            ...         await manager.broadcast_to_room(room, message)
-
-        Note:
-            Messages are sent sequentially, not in parallel.
-            Failed sends automatically clean up dead connections.
-            If room doesn't exist or is empty, nothing happens.
-            For binary data, use websocket.send_bytes() directly on each connection.
-
-        See Also:
-            :meth:`broadcast_to_all`: Broadcast to all connections
-            :meth:`get_room_connections`: Get connection IDs in room
-            :class:`WebSocket.send_text`: Underlying send method
-        """
-        if room in self.rooms:
-            for connection_id in self.rooms[room]:
-                if connection_id in self.connections:
-                    websocket = self.connections[connection_id]
-                    try:
-                        await websocket.send_text(message)
-                    except Exception:
-                        # Connection may be closed, remove it
-                        self.remove_connection(connection_id)
-    
     async def broadcast_to_all(self, message: str):
-        """Broadcast text message to every active connection.
-
-        Sends the same text message to all connections registered with the manager,
-        regardless of room membership. This is useful for system-wide announcements,
-        critical alerts, or global events.
-
-        Failed sends (due to closed connections) automatically trigger cleanup of
-        that connection. Uses list() to create a snapshot of connections to avoid
-        modification during iteration.
-
-        Args:
-            message: Text message to send to all connections. Must be a string.
-
-        Examples:
-            System-wide announcement:
-
-            >>> await manager.broadcast_to_all(
-            ...     "Server will restart in 5 minutes"
-            ... )
-
-            Global notification:
-
-            >>> import json
-            >>> notification = {
-            ...     "type": "announcement",
-            ...     "message": "New feature deployed!",
-            ...     "priority": "high"
-            ... }
-            >>> await manager.broadcast_to_all(json.dumps(notification))
-
-            Scheduled broadcast:
-
-            >>> import asyncio
-            >>>
-            >>> async def scheduled_announcement():
-            ...     while True:
-            ...         await asyncio.sleep(3600)  # Every hour
-            ...         await manager.broadcast_to_all(
-            ...             "Hourly server status: All systems operational"
-            ...         )
-
-            Emergency alert:
-
-            >>> async def emergency_broadcast(alert_message: str):
-            ...     priority_msg = json.dumps({
-            ...         "type": "emergency",
-            ...         "message": alert_message,
-            ...         "timestamp": time.time()
-            ...     })
-            ...     await manager.broadcast_to_all(priority_msg)
-
-            Server shutdown notification:
-
-            >>> async def notify_shutdown():
-            ...     await manager.broadcast_to_all(
-            ...         "Server shutting down for maintenance"
-            ...     )
-            ...     await asyncio.sleep(2)  # Give time to send
-            ...     # Proceed with shutdown...
-
-            Broadcast with counter:
-
-            >>> async def count_broadcast_recipients(message: str):
-            ...     initial_count = len(manager.connections)
-            ...     await manager.broadcast_to_all(message)
-            ...     final_count = len(manager.connections)
-            ...     failed = initial_count - final_count
-            ...     return {"sent": final_count, "failed": failed}
-
-        Note:
-            Sends to ALL connections, ignoring room memberships.
-            Messages are sent sequentially, not in parallel.
-            Creates connection snapshot to handle concurrent modifications.
-            Failed sends automatically clean up dead connections.
-            For large connection counts, consider rate limiting or batching.
-
-        See Also:
-            :meth:`broadcast_to_room`: Broadcast to specific room
-            :meth:`get_room_connections`: Get connections in a room
-            :class:`WebSocket.send_text`: Underlying send method
-        """
-        for connection_id, websocket in list(self.connections.items()):
-            try:
-                await websocket.send_text(message)
-            except Exception:
-                # Connection may be closed, remove it
-                self.remove_connection(connection_id)
+        """Broadcast to all connections across all workers if a broker is attached, else locally."""
+        if self._broker is not None:
+            await self._broker.publish(None, message)
+            return
+        await self.broadcast_local_all(message)
     
     def get_room_connections(self, room: str) -> Set[str]:
         """Get all connection IDs currently in a specific room.

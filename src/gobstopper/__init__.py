@@ -57,7 +57,7 @@ from .http.negotiation import negotiate, negotiate_response
 from .http.sse import format_sse, SSEStream
 from .http.problem import problem
 from .websocket.connection import WebSocket
-from .websocket.manager import WebSocketManager
+from .websocket.manager import WebSocketManager, RedisPubSubBroker
 from .tasks.queue import (
     TaskPriority,
     TaskStatus,
@@ -66,6 +66,7 @@ from .tasks.queue import (
     should_run_background_workers,
 )
 from .tasks.storage import TaskStorage
+from .tasks.postgres_storage import PostgresTaskStorage
 from .eda import (
     EDAConfig,
     EDAMode,
@@ -87,6 +88,7 @@ from .middleware import (
     SecurityMiddleware,
     LimitsMiddleware,
     RequestIDMiddleware,
+    ObservabilityMiddleware,
 )
 from .sessions.storage import BaseSessionStorage, AsyncBaseSessionStorage
 from .sessions.memory_storage import MemorySessionStorage
@@ -94,6 +96,7 @@ from .cache import (
     CacheEntry,
     CacheStore,
     MemoryCacheStore,
+    AsyncRedisCacheStore,
     SurrealCacheStore,
     CacheFacade,
     cache_from_env,
@@ -109,7 +112,7 @@ try:
     from .sessions.sql_storage import PostgresSessionStorage
 except ImportError:
     PostgresSessionStorage = None
-from .utils import TokenBucketLimiter, rate_limit
+from .utils import TokenBucketLimiter, RedisTokenBucketLimiter, rate_limit
 from .config import (
     Config,
     ServerConfig,
@@ -144,12 +147,14 @@ __all__ = [
     # WebSocket
     "WebSocket",
     "WebSocketManager",
+    "RedisPubSubBroker",
     # Tasks
     "TaskPriority",
     "TaskStatus",
     "TaskInfo",
     "TaskQueue",
     "TaskStorage",
+    "PostgresTaskStorage",
     "should_run_background_workers",
     # EDA
     "EDAConfig",
@@ -172,6 +177,7 @@ __all__ = [
     "SecurityMiddleware",
     "LimitsMiddleware",
     "RequestIDMiddleware",
+    "ObservabilityMiddleware",
     # Session Storage (AsyncRedisSessionStorage and PostgresSessionStorage require additional dependencies)
     "BaseSessionStorage",
     "AsyncBaseSessionStorage",
@@ -182,11 +188,13 @@ __all__ = [
     "CacheEntry",
     "CacheStore",
     "MemoryCacheStore",
+    "AsyncRedisCacheStore",
     "SurrealCacheStore",
     "CacheFacade",
     "cache_from_env",
     # Utils
     "TokenBucketLimiter",
+    "RedisTokenBucketLimiter",
     "rate_limit",
     # Configuration
     "Config",

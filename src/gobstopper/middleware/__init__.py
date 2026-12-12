@@ -44,6 +44,7 @@ from .cors import CORSMiddleware
 from .security import SecurityMiddleware
 from .limits import LimitsMiddleware
 from .request_id import RequestIDMiddleware
+from .observability import ObservabilityMiddleware
 
 __all__ = [
     "StaticFileMiddleware",
@@ -51,4 +52,5 @@ __all__ = [
     "SecurityMiddleware",
     "LimitsMiddleware",
     "RequestIDMiddleware",
+    "ObservabilityMiddleware",
 ]
