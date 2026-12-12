@@ -1,134 +1,143 @@
-"""Multipart form data parser for file uploads.
+"""Multipart form data parser for file uploads (Rust SIMD GIL-free accelerated).
 
-Handles parsing of multipart/form-data requests for file uploads.
+Automatically uses ``gobstopper._core.parse_multipart`` (SIMD ``memchr`` scanning
+running inside ``py.allow_threads`` with ``max_parts`` and ``max_header_bytes``
+DoS guards) when the Rust Core extension is available, with a pure-Python fallback.
 """
 
+from __future__ import annotations
+
+import asyncio
 import re
-from typing import Dict, List
+
 from .file_storage import FileStorage
 
+try:
+    from .._core import parse_multipart as _rs_parse_multipart
+except ImportError:  # pragma: no cover - pure Python fallback
+    _rs_parse_multipart = None
 
-def parse_multipart(body: bytes, content_type: str) -> tuple[Dict[str, List[str]], Dict[str, FileStorage]]:
-    """Parse multipart/form-data request body.
 
-    Extracts form fields and uploaded files from multipart encoded body.
-    Returns separate dictionaries for form fields and files.
+def parse_multipart(
+    body: bytes,
+    content_type: str,
+    *,
+    max_parts: int = 1000,
+    max_header_bytes: int = 16_384,
+) -> tuple[dict[str, list[str]], dict[str, FileStorage]]:
+    """Parse a ``multipart/form-data`` request body into ``(form_data, files)``."""
+    if _rs_parse_multipart is not None:
+        raw_fields, raw_files = _rs_parse_multipart(
+            body, content_type, max_parts, max_header_bytes
+        )
+        form_data: dict[str, list[str]] = {}
+        for name, val in raw_fields:
+            form_data.setdefault(name, []).append(val)
+        files: dict[str, FileStorage] = {}
+        for field_name, filename, part_ct, data_bytes in raw_files:
+            files[field_name] = FileStorage(
+                file=data_bytes,
+                filename=filename,
+                name=field_name,
+                content_type=part_ct,
+            )
+        return form_data, files
 
-    Args:
-        body: Raw request body bytes
-        content_type: Content-Type header value (must include boundary)
+    return _parse_multipart_python(
+        body, content_type, max_parts=max_parts, max_header_bytes=max_header_bytes
+    )
 
-    Returns:
-        Tuple of (form_data, files):
-        - form_data: Dict mapping field names to list of values
-        - files: Dict mapping field names to FileStorage objects
 
-    Examples:
-        Parse in request handler:
+async def parse_multipart_async(
+    body: bytes,
+    content_type: str,
+    *,
+    max_parts: int = 1000,
+    max_header_bytes: int = 16_384,
+    thread_offload_bytes: int = 65_536,
+) -> tuple[dict[str, list[str]], dict[str, FileStorage]]:
+    """Async multipart parser: offloads large uploads off the event loop & GIL."""
+    if len(body) >= thread_offload_bytes:
+        return await asyncio.to_thread(
+            parse_multipart,
+            body,
+            content_type,
+            max_parts=max_parts,
+            max_header_bytes=max_header_bytes,
+        )
+    return parse_multipart(
+        body,
+        content_type,
+        max_parts=max_parts,
+        max_header_bytes=max_header_bytes,
+    )
 
-        >>> body = await request.get_data()
-        >>> content_type = request.headers.get('content-type', '')
-        >>> form, files = parse_multipart(body, content_type)
-        >>>
-        >>> # Access form fields
-        >>> title = form.get('title', [''])[0]
-        >>>
-        >>> # Access uploaded file
-        >>> avatar = files.get('avatar')
-        >>> if avatar:
-        ...     avatar.save(f'uploads/{avatar.filename}')
 
-    Note:
-        Boundary is extracted from Content-Type header.
-        Handles both text fields and file uploads.
-        File data is loaded into memory - use streaming for large files.
-
-    Raises:
-        ValueError: If boundary not found in Content-Type header
-    """
-    # Extract boundary from Content-Type
-    boundary_match = re.search(r'boundary=([^;]+)', content_type)
+def _parse_multipart_python(
+    body: bytes,
+    content_type: str,
+    *,
+    max_parts: int = 1000,
+    max_header_bytes: int = 16_384,
+) -> tuple[dict[str, list[str]], dict[str, FileStorage]]:
+    boundary_match = re.search(r"boundary=([^;]+)", content_type)
     if not boundary_match:
         raise ValueError("No boundary found in Content-Type header")
 
     boundary = boundary_match.group(1).strip('"')
-    boundary_bytes = f'--{boundary}'.encode()
-    end_boundary_bytes = f'--{boundary}--'.encode()
+    boundary_bytes = f"--{boundary}".encode()
 
-    form_data: Dict[str, List[str]] = {}
-    files: Dict[str, FileStorage] = {}
+    form_data: dict[str, list[str]] = {}
+    files: dict[str, FileStorage] = {}
 
-    # Split by boundary
     parts = body.split(boundary_bytes)
+    if len(parts) > max_parts + 2:
+        raise ValueError(f"Multipart body exceeds max_parts limit ({max_parts})")
 
     for part in parts:
-        if not part or part == b'--\r\n' or part == b'--':
+        if not part or part in (b"--\r\n", b"--") or part.startswith(b"--"):
             continue
-
-        # Skip empty parts and end boundary
-        if part.startswith(b'--'):
-            continue
-
-        # Split headers from content
         try:
-            header_end = part.index(b'\r\n\r\n')
+            header_end = part.index(b"\r\n\r\n")
         except ValueError:
             continue
+        if header_end > max_header_bytes:
+            raise ValueError(
+                f"Multipart part headers exceed max_header_bytes ({max_header_bytes})"
+            )
 
         headers_bytes = part[:header_end]
-        content = part[header_end + 4:]  # Skip \r\n\r\n
-
-        # Remove trailing \r\n
-        if content.endswith(b'\r\n'):
+        content = part[header_end + 4 :]
+        if content.endswith(b"\r\n"):
             content = content[:-2]
 
-        # Parse headers
-        headers_text = headers_bytes.decode('utf-8', errors='ignore')
-        headers = {}
-        for line in headers_text.split('\r\n'):
-            if ':' in line:
-                key, value = line.split(':', 1)
+        headers_text = headers_bytes.decode("utf-8", errors="ignore")
+        headers: dict[str, str] = {}
+        for line in headers_text.split("\r\n"):
+            if ":" in line:
+                key, value = line.split(":", 1)
                 headers[key.strip().lower()] = value.strip()
 
-        # Parse Content-Disposition
-        disposition = headers.get('content-disposition', '')
+        disposition = headers.get("content-disposition", "")
         if not disposition:
             continue
-
-        # Extract field name
         name_match = re.search(r'name="([^"]+)"', disposition)
         if not name_match:
             continue
-
         field_name = name_match.group(1)
 
-        # Check if it's a file upload
         filename_match = re.search(r'filename="([^"]*)"', disposition)
-
         if filename_match:
-            # It's a file upload
             filename = filename_match.group(1)
-            content_type_header = headers.get('content-type', 'application/octet-stream')
-
-            file_storage = FileStorage(
+            part_ct = headers.get("content-type", "application/octet-stream")
+            files[field_name] = FileStorage(
                 file=content,
-                filename=filename if filename else None,
+                filename=filename,
                 name=field_name,
-                content_type=content_type_header,
-                headers=headers
+                content_type=part_ct,
             )
-            files[field_name] = file_storage
         else:
-            # It's a regular form field
-            try:
-                value = content.decode('utf-8', errors='replace')
-                if field_name not in form_data:
-                    form_data[field_name] = []
-                form_data[field_name].append(value)
-            except Exception:
-                pass
+            value = content.decode("utf-8", errors="ignore")
+            form_data.setdefault(field_name, []).append(value)
 
     return form_data, files
-
-
-__all__ = ['parse_multipart']

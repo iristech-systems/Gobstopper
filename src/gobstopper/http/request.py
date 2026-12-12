@@ -14,6 +14,11 @@ from urllib.parse import parse_qs
 _JSON_DECODER = msgspec.json.Decoder()
 
 try:
+    from .._core import check_json_depth as _rs_check_json_depth
+except ImportError:  # pragma: no cover
+    _rs_check_json_depth = None
+
+try:
     from granian.rsgi import Scope, HTTPProtocol
 except ImportError:
     from typing import TypedDict
@@ -1192,31 +1197,17 @@ class Request:
         if self._json is None:
             data = await self.get_data()
             if data:
-                obj = msgspec.json.decode(data)
-                # Optional max depth validation
-                try:
-                    max_depth = getattr(self, "max_json_depth", None)
-                except Exception:
-                    max_depth = None
-                if max_depth is not None:
-
-                    def _depth(x, d=0):
-                        if isinstance(x, (dict, list, tuple)):
-                            if d >= int(max_depth):
-                                return d + 1
-                            if isinstance(x, dict):
-                                return max(
-                                    [_depth(v, d + 1) for v in x.values()] or [d + 1]
-                                )
-                            else:
-                                return max([_depth(v, d + 1) for v in x] or [d + 1])
-                        return d + 1
-
-                    depth = _depth(obj, 0)
-                    if depth > int(max_depth):
+                max_depth = getattr(self, "max_json_depth", None)
+                if max_depth is not None and _rs_check_json_depth is not None:
+                    try:
+                        _rs_check_json_depth(data, int(max_depth))
+                    except ValueError as exc:
                         from .errors import BodyValidationError
 
-                        raise BodyValidationError("JSON depth exceeds maximum")
+                        raise BodyValidationError(str(exc)) from exc
+                obj = msgspec.json.decode(data)
+                if max_depth is not None and _rs_check_json_depth is None:
+                    self._check_json_depth(obj)
                 self._json = obj
             else:
                 self._json = None
@@ -1228,10 +1219,10 @@ class Request:
             content_type = self.headers.get("content-type", "")
             if "multipart/form-data" in content_type:
                 try:
-                    from .multipart import parse_multipart
+                    from .multipart import parse_multipart_async
 
                     data = await self.get_data()
-                    form_data, files = parse_multipart(data, content_type)
+                    form_data, files = await parse_multipart_async(data, content_type)
                     self._form = form_data
                     self._files = files
                 except Exception:
@@ -1678,16 +1669,23 @@ class Request:
             raise BodyValidationError("Empty JSON body")
 
         try:
+            # Pre-allocation GIL-free Rust JSON depth guard (blocks depth-bomb DoS before decoding!)
+            if self.max_json_depth is not None and _rs_check_json_depth is not None:
+                try:
+                    _rs_check_json_depth(data, int(self.max_json_depth))
+                except ValueError as exc:
+                    raise BodyValidationError(str(exc)) from exc
+
             if model is None:
                 if self._json is not None:
                     return self._json
                 obj = _JSON_DECODER.decode(data)
-                if self.max_json_depth is not None:
+                if self.max_json_depth is not None and _rs_check_json_depth is None:
                     self._check_json_depth(obj)
                 self._json = obj
                 return obj
             else:
-                if self.max_json_depth is not None:
+                if self.max_json_depth is not None and _rs_check_json_depth is None:
                     raw_obj = _JSON_DECODER.decode(data)
                     self._check_json_depth(raw_obj)
                     return msgspec.convert(raw_obj, type=model)

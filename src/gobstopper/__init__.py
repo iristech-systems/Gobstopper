@@ -90,6 +90,7 @@ from .middleware import (
     LimitsMiddleware,
     RequestIDMiddleware,
     ObservabilityMiddleware,
+    CompressionMiddleware,
 )
 from .sessions.storage import BaseSessionStorage, AsyncBaseSessionStorage
 from .sessions.memory_storage import MemorySessionStorage
@@ -113,7 +114,19 @@ try:
     from .sessions.sql_storage import PostgresSessionStorage
 except ImportError:
     PostgresSessionStorage = None
-from .utils import TokenBucketLimiter, RedisTokenBucketLimiter, rate_limit
+from .utils import (
+    TokenBucketLimiter,
+    RedisTokenBucketLimiter,
+    rate_limit,
+    is_gil_free_ready,
+    sha256_hex,
+    hmac_sha256_hex,
+    hmac_sha256_verify,
+    hash_password,
+    verify_password,
+    hash_password_async,
+    verify_password_async,
+)
 from .config import (
     Config,
     ServerConfig,
@@ -179,6 +192,7 @@ __all__ = [
     "LimitsMiddleware",
     "RequestIDMiddleware",
     "ObservabilityMiddleware",
+    "CompressionMiddleware",
     # Session Storage (AsyncRedisSessionStorage and PostgresSessionStorage require additional dependencies)
     "BaseSessionStorage",
     "AsyncBaseSessionStorage",
@@ -197,6 +211,14 @@ __all__ = [
     "TokenBucketLimiter",
     "RedisTokenBucketLimiter",
     "rate_limit",
+    "is_gil_free_ready",
+    "sha256_hex",
+    "hmac_sha256_hex",
+    "hmac_sha256_verify",
+    "hash_password",
+    "verify_password",
+    "hash_password_async",
+    "verify_password_async",
     # Configuration
     "Config",
     "ServerConfig",

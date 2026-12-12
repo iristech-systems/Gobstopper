@@ -26,10 +26,15 @@ Enterprise hardening, Rust Core v2 rewrite, bare-metal RSGI hot-path performance
 
 ### Rust Core v2 & RSGI Performance
 
-- **Rust Core v2 (`rust/gobstopper_core_rs/`)**:
-  - Stripped unused crates (`tera`, `tokio`, `notify`, `dashmap`, `regex`, `serde`, `serde_json`, `pythonize`), removed `src/json.rs`, and enabled thin LTO (`maturin develop --release` builds in ~2.2s).
-  - Rewrote `routing.rs` with O(1) per-method static `HashMap` lookup, backtracking typed dynamic trie (`int`/`uuid`/`date`/`str`/`path`), zero-allocation byte validators, working `<path:rest>` tail wildcards, and segment-level percent decoding (blocking `%2F` smuggling).
+- **Rust Core v2 (`rust/gobstopper_core_rs/`, PyO3 0.24, PEP 703 `gil_used = false`)**:
+  - Upgraded to PyO3 `0.24` with `#[pymodule(gil_used = false)]` for **free-threaded Python (`3.13t` / `3.14t`)** compatibility, plus zero-overhead `_GIL_DISABLED` locking on `ObservabilityMiddleware` and `TokenBucketLimiter` and `is_gil_free_ready()` probe.
+  - Stripped legacy crates (`tera`, `tokio`, `notify`, `dashmap`, `regex`, `serde`, `serde_json`, `pythonize`), removed `src/json.rs`, and enabled thin LTO.
+  - Rewrote `routing.rs` with O(1) per-method static `HashMap` lookup (including `QUERY` fast slot), backtracking typed dynamic trie (`int`/`float`/`uuid`/`date`/`str`/`path`), zero-allocation byte validators, working `<path:rest>` tail wildcards, and segment-level percent decoding (blocking `%2F` smuggling).
   - Rewrote `static_files.rs` with canonical root containment, GIL-free (`py.allow_threads`) disk I/O + SHA-256 ETags, bounded FIFO cache across both `serve()` and `serve_adv()`, and RFC `Accept-Encoding` `q=0` handling.
+  - Added GIL-free Rust response compression (`CompressionMiddleware`: `zstd` / `br` / `gzip` / `deflate` with RFC 9110 `q=` negotiation and large-body thread offload).
+  - Added GIL-free SIMD `memchr` multipart/form-data parser (`parse_multipart` / `parse_multipart_async`) with `max_parts` & `max_header_bytes` DoS guards (~10.8 GB/s on 10 MB uploads).
+  - Added GIL-free pre-allocation RFC 8259 JSON nesting depth scanner (`check_json_depth`) wired into `Request.json()` / `get_json()` before `msgspec` allocates (~904 MB/s).
+  - Added GIL-free Rust crypto helpers (`gobstopper.utils.crypto`: `sha256_hex`, `hmac_sha256_hex`, constant-time `hmac_sha256_verify`, and OWASP Argon2id `hash_password`/`verify_password` + async wrappers).
 - **Zero-Overhead RSGI Hot Path**:
   - Pre-compiled per-route RSGI dispatch pipelines and switched `__rsgi__` to synchronous coroutine delegation.
   - Standardized `Request`, `Response`, `RouteHandler`, sessions, cache, and tasks on `__slots__` and `msgspec.json`.
@@ -49,7 +54,7 @@ Enterprise hardening, Rust Core v2 rewrite, bare-metal RSGI hot-path performance
   - `PostgresTaskStorage` (`asyncpg` + `SELECT ... FOR UPDATE SKIP LOCKED`) with multi-worker `TaskQueue` support (`is_distributed=True`).
   - `RedisPubSubBroker` for cross-worker `WebSocketManager` room and global broadcasts.
 - **`ObservabilityMiddleware`**: Built-in W3C `traceparent` parsing/propagation (`request.trace_id`/`request.span_id`), optional OpenTelemetry SERVER spans, optional structured JSON access logs, and zero-dep low-cardinality Prometheus `/metrics` (`gobstopper_http_requests_total`, duration histogram, in-flight gauge).
-- **CI & Test Suite**: Added 61-test `pytest` suite (`tests/`) and Python 3.10–3.13 + Rust Core v2 GitHub Actions workflow (`.github/workflows/ci.yml`).
+- **CI & Test Suite**: Added 67-test `pytest` suite (`tests/`) and Python 3.10–3.13 + Rust Core v2 GitHub Actions workflow (`.github/workflows/ci.yml`).
 
 ### Shared Schema Engine, Typed HTTP Primitives & OpenAPI 3.1/3.2
 

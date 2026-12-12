@@ -31,11 +31,21 @@ Single worker, `uvloop`, 32 concurrent keep-alive connections, macOS ARM64, Pyth
 | Static JSON + 2 middleware (compiled chain) | **408,845 req/s** | 2.45 µs |
 | `RustStaticMiddleware` (1.2 KB, GIL-free cached) | **208,252 req/s** | 4.80 µs |
 
+### GIL-Free Rust Core Primitives (`gobstopper._core`, `gil_used = false`)
+
+| Operation (off the GIL via `py.allow_threads`) | Latency | Throughput |
+| --- | ---: | ---: |
+| `zstd` compression (100 KB JSON → 0.08 KB) | **0.009 ms** | **10.9 GB/s** |
+| `br` Brotli compression (100 KB JSON → 0.07 KB) | **0.094 ms** | **1.03 GB/s** |
+| `gzip` compression (100 KB JSON → 0.43 KB) | **0.101 ms** | **960 MB/s** |
+| Pre-allocation JSON depth guard (100 KB JSON) | **0.108 ms** | **904 MB/s** |
+| SIMD `memchr` multipart upload parser (10 MB) | **0.925 ms** | **10.8 GB/s** |
+
 ---
 
 ## 🆕 Highlights in 0.6.0
 
-- **Rust Core v2 (`gobstopper_core_rs`)**: Slim 6-crate PyO3 extension with thin LTO, O(1) static + backtracking typed dynamic trie router (`int`/`uuid`/`date`/`str`/`path`), `%2F` smuggling protection, and GIL-free SHA-256 ETag static file handler.
+- **Rust Core v2 & Free-Threaded Python (`gil_used = false`)**: PyO3 `0.24` extension ready for PEP 703 free-threaded Python (`3.13t`/`3.14t`), with O(1) static + backtracking typed dynamic trie router (`int`/`float`/`uuid`/`date`/`str`/`path` + `QUERY`), GIL-free SHA-256 static serving, GIL-free `CompressionMiddleware` (`zstd`/`br`/`gzip`), SIMD multipart upload parser, pre-allocation JSON depth DoS scanner, and GIL-free OWASP Argon2id / HMAC-SHA256 crypto helpers.
 - **Zero-Overhead RSGI Dispatch**: Pre-compiled per-route middleware & handler pipelines dispatched synchronously from `__rsgi__`, standardized on `__slots__` and `msgspec.json`.
 - **Enterprise Security Lockdown**: Signed cookies by default (`sign_session_id=True`), fail-closed production `Config` validation, CIDR-aware `trusted_proxies`, streaming `max_body_bytes` & iterative `max_json_depth`, canonical symlink-safe static serving, CRLF/XSS/DNS-rebinding defenses, and opt-in Mission Control Dashboard.
 - **Typed HTTP Primitives & OpenAPI 3.1 / 3.2**: Single-source-of-truth `Query`, `Header`, `Cookie`, `Path`, `Body` descriptors with runtime RFC 9457 (`422`) validation, shared JSON Schema 2020-12 `SchemaEngine`, `QUERY` HTTP method, streaming `itemSchema` (SSE / JSONL), `webhooks`, and built-in **Scalar**, ReDoc, and Stoplight Elements UIs.
@@ -215,6 +225,7 @@ if __name__ == "__main__":
 ```python
 import os
 from gobstopper import (
+    CompressionMiddleware,
     Config,
     CORSConfig,
     CORSMiddleware,
@@ -224,6 +235,8 @@ from gobstopper import (
     RequestIDMiddleware,
     SecurityConfig,
     SecurityMiddleware,
+    hash_password_async,
+    verify_password_async,
 )
 
 cfg = Config(
@@ -256,6 +269,10 @@ app.add_middleware(
 app.add_middleware(
     SecurityMiddleware(secret_key=cfg.security.secret_key, enable_csrf=True),
     priority=80,
+)
+app.add_middleware(
+    CompressionMiddleware(minimum_size=1024, encodings=("zstd", "br", "gzip")),
+    priority=70,
 )
 
 
@@ -336,7 +353,7 @@ src/gobstopper/
 ├── eda/                   # Event dispatcher, stores, and bridges
 ├── cache.py               # L1 Memory + L2 Async Redis / Surreal CacheFacade
 └── testing.py             # Synchronous RSGI TestClient
-tests/                     # 61-test security, Rust Core v2, perf, enterprise, OpenAPI & MCP suite
+tests/                     # 67-test security, Rust Core v2, GIL-free, enterprise, OpenAPI & MCP suite
 benchmarks/                # In-process RSGI & live Granian HTTP/1.1 benchmarks
 ```
 
@@ -351,7 +368,7 @@ uv sync --extra dev --extra templates
 # Build Rust Core v2 release extension into .venv
 uv run maturin develop --release
 
-# Run the full test suite (61 tests)
+# Run the full test suite (67 tests)
 uv run pytest -v
 
 # Lint

@@ -271,7 +271,7 @@ impl StaticHandler {
             if client_etag == asset.etag {
                 STATIC_304_TOTAL.fetch_add(1, Ordering::Relaxed);
                 return Ok(Some((
-                    PyBytes::new_bound(py, &[]),
+                    PyBytes::new(py, &[]),
                     asset.content_type.clone(),
                     asset.etag.clone(),
                     304,
@@ -280,7 +280,7 @@ impl StaticHandler {
         }
 
         Ok(Some((
-            PyBytes::new_bound(py, &asset.content),
+            PyBytes::new(py, &asset.content),
             asset.content_type.clone(),
             asset.etag.clone(),
             200,
@@ -320,7 +320,7 @@ impl StaticHandler {
                 if asset.encoding.is_some() {
                     headers.insert("vary".to_string(), "Accept-Encoding".to_string());
                 }
-                return Ok(Some((PyBytes::new_bound(py, &[]), headers, 304)));
+                return Ok(Some((PyBytes::new(py, &[]), headers, 304)));
             }
         }
         if let Some(since) = if_modified_since {
@@ -334,7 +334,7 @@ impl StaticHandler {
                     if asset.encoding.is_some() {
                         headers.insert("vary".to_string(), "Accept-Encoding".to_string());
                     }
-                    return Ok(Some((PyBytes::new_bound(py, &[]), headers, 304)));
+                    return Ok(Some((PyBytes::new(py, &[]), headers, 304)));
                 }
             }
         }
@@ -370,12 +370,12 @@ impl StaticHandler {
                         } else {
                             let mut h = HashMap::with_capacity(1);
                             h.insert("content-range".to_string(), format!("bytes */{}", total_len));
-                            return Ok(Some((PyBytes::new_bound(py, &[]), h, 416)));
+                            return Ok(Some((PyBytes::new(py, &[]), h, 416)));
                         }
                     } else {
                         let mut h = HashMap::with_capacity(1);
                         h.insert("content-range".to_string(), format!("bytes */{}", total_len));
-                        return Ok(Some((PyBytes::new_bound(py, &[]), h, 416)));
+                        return Ok(Some((PyBytes::new(py, &[]), h, 416)));
                     }
                 }
             }
@@ -396,7 +396,7 @@ impl StaticHandler {
         headers.insert("cache-control".to_string(), asset.cache_control.clone());
         headers.insert("content-length".to_string(), body_slice.len().to_string());
 
-        Ok(Some((PyBytes::new_bound(py, body_slice), headers, status)))
+        Ok(Some((PyBytes::new(py, body_slice), headers, status)))
     }
 
     pub fn clear_cache(&self) {

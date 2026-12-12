@@ -15,11 +15,17 @@ from __future__ import annotations
 
 import functools
 import inspect
+import sys
+import threading
 import time
 from collections import OrderedDict
 from typing import Callable, Any, Optional
 
 from ..http.problem import problem
+
+_GIL_DISABLED: bool = bool(
+    hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+)
 
 
 _REDIS_TOKEN_BUCKET_LUA = """
@@ -105,6 +111,7 @@ class TokenBucketLimiter:
         self.capacity = int(capacity)
         self.max_buckets = max(1, int(max_buckets))
         self._buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()
+        self._lock: threading.Lock | None = threading.Lock() if _GIL_DISABLED else None
         # maps key -> (tokens, last_ts)
 
     def _now(self) -> float:
@@ -131,24 +138,31 @@ class TokenBucketLimiter:
             self._buckets.popitem(last=False)
 
     def allow(self, key: str, cost: float = 1.0) -> bool:
-        now = self._now()
-        existing = self._buckets.get(key)
-        if existing is None:
-            self._evict_if_needed(now)
-            tokens, last = float(self.capacity), now
-        else:
-            tokens, last = existing
-            self._buckets.move_to_end(key)
+        lock = self._lock
+        if lock is not None:
+            lock.acquire()
+        try:
+            now = self._now()
+            existing = self._buckets.get(key)
+            if existing is None:
+                self._evict_if_needed(now)
+                tokens, last = float(self.capacity), now
+            else:
+                tokens, last = existing
+                self._buckets.move_to_end(key)
 
-        elapsed = max(0.0, now - last)
-        tokens = min(self.capacity, tokens + elapsed * self.rate)
-        if tokens >= cost:
-            tokens -= cost
-            self._buckets[key] = (tokens, now)
-            return True
-        else:
-            self._buckets[key] = (tokens, now)
-            return False
+            elapsed = max(0.0, now - last)
+            tokens = min(self.capacity, tokens + elapsed * self.rate)
+            if tokens >= cost:
+                tokens -= cost
+                self._buckets[key] = (tokens, now)
+                return True
+            else:
+                self._buckets[key] = (tokens, now)
+                return False
+        finally:
+            if lock is not None:
+                lock.release()
 
 
 _PERIOD_SECONDS = {"second": 1, "minute": 60, "hour": 3600}

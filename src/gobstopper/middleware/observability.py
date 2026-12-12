@@ -21,6 +21,8 @@ from __future__ import annotations
 import hmac
 import os
 import re
+import sys
+import threading
 import time
 from collections.abc import Iterable
 from typing import Any
@@ -29,6 +31,10 @@ import msgspec
 
 from ..http.response import JSONResponse, Response
 from ..log import log
+
+_GIL_DISABLED: bool = bool(
+    hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+)
 
 _TRACEPARENT_RE = re.compile(
     r"^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$"
@@ -119,7 +125,8 @@ class ObservabilityMiddleware:
         self.exclude_paths: frozenset[str] = frozenset(exclude_paths)
         self.expose_trace_header = expose_trace_header
 
-        # In-process Prometheus metric storage (single event-loop thread -> lock-free!)
+        # In-process Prometheus metric storage (lock-free on GIL builds; Lock-guarded on PEP 703 free-threaded builds)
+        self._lock: threading.Lock | None = threading.Lock() if _GIL_DISABLED else None
         self.in_flight: int = 0
         # (method, route, status_str) -> count
         self._req_counts: dict[tuple[str, str, str], int] = {}
@@ -132,21 +139,28 @@ class ObservabilityMiddleware:
     def _record_metrics(
         self, method: str, route: str, status: int, duration_s: float
     ) -> None:
-        key = (method, route, str(status))
-        self._req_counts[key] = self._req_counts.get(key, 0) + 1
+        lock = self._lock
+        if lock is not None:
+            lock.acquire()
+        try:
+            key = (method, route, str(status))
+            self._req_counts[key] = self._req_counts.get(key, 0) + 1
 
-        hkey = (method, route)
-        buckets = self.buckets
-        nb = len(buckets)
-        entry = self._dur_hist.get(hkey)
-        if entry is None:
-            entry = [0.0] * (nb + 2)
-            self._dur_hist[hkey] = entry
-        for i, upper in enumerate(buckets):
-            if duration_s <= upper:
-                entry[i] += 1.0
-        entry[nb] += 1.0  # +Inf / total count
-        entry[nb + 1] += duration_s  # _sum
+            hkey = (method, route)
+            buckets = self.buckets
+            nb = len(buckets)
+            entry = self._dur_hist.get(hkey)
+            if entry is None:
+                entry = [0.0] * (nb + 2)
+                self._dur_hist[hkey] = entry
+            for i, upper in enumerate(buckets):
+                if duration_s <= upper:
+                    entry[i] += 1.0
+            entry[nb] += 1.0  # +Inf / total count
+            entry[nb + 1] += duration_s  # _sum
+        finally:
+            if lock is not None:
+                lock.release()
 
     def render_prometheus(self) -> str:
         """Render current metrics in Prometheus text exposition format (0.0.4)."""

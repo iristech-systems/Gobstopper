@@ -3,8 +3,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::collections::{HashMap, HashSet};
 
-// Zero-allocation HTTP method slots for the 8 common methods
-const NUM_FAST_METHODS: usize = 8;
+// Zero-allocation HTTP method slots for the 9 common methods (including OpenAPI 3.2 QUERY)
+const NUM_FAST_METHODS: usize = 9;
 
 #[inline]
 fn fast_method_index(method: &str) -> Option<usize> {
@@ -17,6 +17,7 @@ fn fast_method_index(method: &str) -> Option<usize> {
         "HEAD" | "head" => Some(5),
         "OPTIONS" | "options" => Some(6),
         "WEBSOCKET" | "websocket" => Some(7),
+        "QUERY" | "query" => Some(8),
         _ => None,
     }
 }
@@ -32,6 +33,7 @@ fn fast_method_name(idx: usize) -> &'static str {
         5 => "HEAD",
         6 => "OPTIONS",
         7 => "WEBSOCKET",
+        8 => "QUERY",
         _ => "",
     }
 }
@@ -40,10 +42,11 @@ fn fast_method_name(idx: usize) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Converter {
     Int = 0,
-    Uuid = 1,
-    Date = 2,
-    String = 3,
-    Path = 4, // tail wildcard that consumes remaining segments
+    Float = 1,
+    Uuid = 2,
+    Date = 3,
+    String = 4,
+    Path = 5, // tail wildcard that consumes remaining segments
 }
 
 impl Converter {
@@ -51,6 +54,7 @@ impl Converter {
     fn from_name(name: &str) -> Self {
         match name {
             "int" => Converter::Int,
+            "float" => Converter::Float,
             "uuid" => Converter::Uuid,
             "date" => Converter::Date,
             "path" => Converter::Path,
@@ -64,9 +68,21 @@ impl Converter {
         match self {
             Converter::String | Converter::Path => !value.is_empty(),
             Converter::Int => validate_int(value),
+            Converter::Float => validate_float(value),
             Converter::Uuid => validate_uuid(value),
             Converter::Date => validate_date(value),
         }
+    }
+}
+
+#[inline]
+fn validate_float(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    match s.parse::<f64>() {
+        Ok(v) => v.is_finite(),
+        Err(_) => false,
     }
 }
 
@@ -621,6 +637,7 @@ impl Router {
                     let value_str = value.to_string();
                     url = url.replace(&format!("<{}>", key_str), &value_str);
                     url = url.replace(&format!("<int:{}>", key_str), &value_str);
+                    url = url.replace(&format!("<float:{}>", key_str), &value_str);
                     url = url.replace(&format!("<uuid:{}>", key_str), &value_str);
                     url = url.replace(&format!("<date:{}>", key_str), &value_str);
                     url = url.replace(&format!("<path:{}>", key_str), &value_str);

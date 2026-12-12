@@ -45,6 +45,7 @@ from .security import SecurityMiddleware
 from .limits import LimitsMiddleware
 from .request_id import RequestIDMiddleware
 from .observability import ObservabilityMiddleware
+from .compression import CompressionMiddleware
 
 __all__ = [
     "StaticFileMiddleware",
@@ -53,4 +54,5 @@ __all__ = [
     "LimitsMiddleware",
     "RequestIDMiddleware",
     "ObservabilityMiddleware",
+    "CompressionMiddleware",
 ]
