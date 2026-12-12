@@ -46,6 +46,7 @@ from .limits import LimitsMiddleware
 from .request_id import RequestIDMiddleware
 from .observability import ObservabilityMiddleware
 from .compression import CompressionMiddleware
+from .sentry import SentryMiddleware, init_sentry, capture_task_exception
 
 __all__ = [
     "StaticFileMiddleware",
@@ -55,4 +56,7 @@ __all__ = [
     "RequestIDMiddleware",
     "ObservabilityMiddleware",
     "CompressionMiddleware",
+    "SentryMiddleware",
+    "init_sentry",
+    "capture_task_exception",
 ]
