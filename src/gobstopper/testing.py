@@ -87,6 +87,8 @@ class _FakeProtocol:
 class TestResponse:
     """Wraps the result captured by _FakeProtocol."""
 
+    __test__ = False
+
     def __init__(self, status: int, rsgi_headers: list[tuple[str, str]], body: bytes):
         self.status = status
         self.headers: dict[str, str] = {k.lower(): v for k, v in rsgi_headers}
@@ -124,6 +126,8 @@ class TestClient:
         raise_server_errors: If ``True`` (default), 5xx responses raise
             :exc:`AssertionError` so tests fail loudly.
     """
+
+    __test__ = False
 
     def __init__(self, app: Any, raise_server_errors: bool = True):
         self.app = app

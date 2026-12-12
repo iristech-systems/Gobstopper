@@ -243,5 +243,5 @@ config.production.toml
 techempower-submission/
 
 # Root test files (use tests/ directory)
-test_*.py
-*_test.py
+/test_*.py
+/*_test.py
