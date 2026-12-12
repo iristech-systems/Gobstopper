@@ -51,48 +51,19 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 from ..log import log
 
+_JSON_ENCODER = msgspec.json.Encoder()
+
+
+def _reject_crlf(label: str, value: str) -> str:
+    if "\r" in value or "\n" in value or "\x00" in value:
+        raise ValueError(f"Invalid {label}: header control characters are not allowed")
+    return value
+
 
 class Response:
-    """HTTP response with flexible content types and headers.
+    """HTTP response with flexible content types and headers."""
 
-    Represents an HTTP response with configurable status code, headers,
-    and body content. Supports automatic content type detection and
-    header management for RSGI protocol compatibility.
-
-    Args:
-        body: Response content as string or bytes
-        status: HTTP status code (default: 200)
-        headers: HTTP headers as dict (optional)
-        content_type: MIME type override (auto-detected if not provided)
-
-    Attributes:
-        body: Response body content
-        status: HTTP status code
-        headers: Response headers dict
-
-    Examples:
-        Text response:
-
-        >>> return Response("Hello World")
-        >>> return Response("Error message", status=400)
-
-        HTML response:
-
-        >>> html = "<h1>Welcome</h1>"
-        >>> return Response(html, content_type="text/html")
-
-        Custom headers:
-
-        >>> return Response("OK", headers={"X-Custom": "value"})
-
-        Binary content:
-
-        >>> return Response(image_bytes, content_type="image/png")
-
-    Note:
-        Content-Type is auto-detected: string content defaults to text/html,
-        bytes content defaults to application/octet-stream.
-    """
+    __slots__ = ("status", "body", "_headers_dict", "_cookies")
 
     def __init__(
         self,
@@ -101,67 +72,60 @@ class Response:
         headers: dict[str, str] | None = None,
         content_type: str | None = None,
     ):
-        """Initialize the response.
-
-        Args:
-            body: Response content. Can be string, bytes, or object with __html__ method.
-            status: HTTP status code (default: 200)
-            headers: HTTP headers as dict (optional)
-            content_type: MIME type override (auto-detected if not provided)
-        """
-        # Auto-detect htpy/HTML objects
-        if hasattr(body, "__html__"):
-            body = body.__html__()
-            if content_type is None:
-                content_type = "text/html; charset=utf-8"
-
-        self.status = status
-        self._headers_dict = headers or {}
-        self._cookies: list[str] = []
-        self._header_index: dict[str, str] = {
-            k.lower(): k for k in self._headers_dict.keys()
-        }
-        self._rsgi_headers_cache: list[tuple[str, str]] | None = None
-
-        # Handle different body types and content-type detection
-        if isinstance(body, str):
-            self.body = body.encode("utf-8")
+        # Fast path for the 99% case: str or bytes without __html__
+        btype = type(body)
+        if btype is str:
+            self.body: bytes | str = body
             default_type = "text/html; charset=utf-8"
-        elif isinstance(body, bytes):
+        elif btype is bytes:
             self.body = body
             default_type = "application/octet-stream"
+        elif hasattr(body, "__html__"):
+            self.body = body.__html__()
+            if content_type is None:
+                content_type = "text/html; charset=utf-8"
+            default_type = "text/html; charset=utf-8"
         else:
-            # Fallback for other types - convert to str
-            self.body = str(body).encode("utf-8")
+            self.body = str(body)
             default_type = "text/plain; charset=utf-8"
 
-        # Set Content-Type if not provided in headers or argument
-        if not self._get_header("content-type"):
-            if content_type:
-                self._set_header("content-type", content_type)
-            else:
-                self._set_header("content-type", default_type)
+        self.status = status
+        self._cookies: list[str] = []
+
+        if headers is None:
+            self._headers_dict = {"content-type": content_type or default_type}
+        else:
+            self._headers_dict = headers
+            if not self._has_content_type(headers):
+                self._headers_dict["content-type"] = content_type or default_type
+
+    @staticmethod
+    def _has_content_type(headers: dict[str, str]) -> bool:
+        if "content-type" in headers or "Content-Type" in headers:
+            return True
+        for k in headers:
+            if k.lower() == "content-type":
+                return True
+        return False
 
     def _get_header(self, name: str) -> str | None:
         """Get a header value case-insensitively."""
-        if len(self._header_index) != len(self._headers_dict):
-            self._header_index = {k.lower(): k for k in self._headers_dict.keys()}
-            self._rsgi_headers_cache = None
-        key = self._header_index.get(name.lower())
-        if key is None:
-            return None
-        return self._headers_dict.get(key)
+        if name in self._headers_dict:
+            return self._headers_dict[name]
+        target = name.lower()
+        for k, v in self._headers_dict.items():
+            if k.lower() == target:
+                return v
+        return None
 
     def _set_header(self, name: str, value: str):
         """Set a header value, replacing existing case-insensitively."""
-        if len(self._header_index) != len(self._headers_dict):
-            self._header_index = {k.lower(): k for k in self._headers_dict.keys()}
-        name_lower = name.lower()
-        existing = self._header_index.get(name_lower)
-        key = existing or name
-        self._headers_dict[key] = value
-        self._header_index[name_lower] = key
-        self._rsgi_headers_cache = None
+        target = name.lower()
+        for k in self._headers_dict:
+            if k.lower() == target:
+                self._headers_dict[k] = value
+                return
+        self._headers_dict[name] = value
 
     @property
     def headers(self) -> dict[str, str]:
@@ -234,6 +198,18 @@ class Response:
         See Also:
             :meth:`delete_cookie`: Remove a cookie
         """
+        _reject_crlf("cookie name", name)
+        _reject_crlf("cookie value", value)
+        _reject_crlf("cookie path", path)
+        if domain is not None:
+            _reject_crlf("cookie domain", domain)
+        if expires is not None:
+            _reject_crlf("cookie expires", expires)
+        if samesite is not None:
+            _reject_crlf("cookie samesite", samesite)
+        if any(ch in name for ch in ";=, \t"):
+            raise ValueError(f"Invalid cookie name: {name!r}")
+
         # Enforce secure defaults in production unless explicitly overridden via env flag
         try:
             env = os.getenv("ENV", "development").lower()
@@ -276,7 +252,6 @@ class Response:
         if samesite:
             parts.append(f"SameSite={samesite}")
         self._cookies.append("; ".join(parts))
-        self._rsgi_headers_cache = None
 
     def delete_cookie(self, name: str, *, path: str = "/", domain: str | None = None):
         """Delete a cookie by setting it to expire immediately.
@@ -313,126 +288,34 @@ class Response:
         self.set_cookie(name, "", path=path, domain=domain, max_age=0)
 
     def to_rsgi_headers(self) -> list[tuple[str, str]]:
-        """Convert response headers to RSGI protocol format.
-
-        Transforms the headers dictionary and cookie list into the list of tuples
-        format required by the RSGI (Rust Server Gateway Interface) protocol.
-
-        Returns:
-            List of (name, value) tuples for RSGI response headers. Each cookie
-            generates a separate ("set-cookie", cookie_string) tuple.
-
-        Examples:
-            >>> response = Response("OK", headers={"X-Custom": "value"})
-            >>> response.set_cookie("session", "abc123")
-            >>> response.to_rsgi_headers()
-            [('content-type', 'text/html; charset=utf-8'),
-             ('X-Custom', 'value'),
-             ('set-cookie', 'session=abc123; Path=/; Secure; HttpOnly; SameSite=Strict')]
-
-        Note:
-            This method is called internally by the Gobstopper framework when
-            sending responses through the RSGI protocol. You typically
-            don't need to call it directly.
-
-            Multiple Set-Cookie headers are properly handled as separate
-            tuples, as required by HTTP specifications and RSGI protocol.
-
-        See Also:
-            :class:`Gobstopper`: Main application class handling RSGI protocol
-        """
-        if len(self._header_index) != len(self._headers_dict):
-            self._header_index = {k.lower(): k for k in self._headers_dict.keys()}
-            self._rsgi_headers_cache = None
-        if self._rsgi_headers_cache is None:
-            self._rsgi_headers_cache = [(k, v) for k, v in self.headers.items()]
-        items = list(self._rsgi_headers_cache)
-        for c in self._cookies:
-            items.append(("set-cookie", c))
+        """Convert response headers to RSGI protocol format."""
+        items = list(self._headers_dict.items())
+        if self._cookies:
+            for c in self._cookies:
+                items.append(("set-cookie", c))
         return items
 
 
 class JSONResponse(Response):
-    """HTTP response for JSON data with automatic, high-performance serialization.
+    """HTTP response for JSON data with automatic, high-performance serialization."""
 
-    Convenience class for returning JSON responses with proper Content-Type
-    headers and optimized JSON serialization using `msgspec`.
+    __slots__ = ()
 
-    Args:
-        data: Python object to serialize as JSON (dict, list, primitives)
-        status: HTTP status code (default: 200)
-        **kwargs: Additional arguments passed to parent Response class
-
-    Examples:
-        Dictionary response:
-
-        >>> return JSONResponse({"message": "Success", "data": results})
-
-        List response:
-
-        >>> return JSONResponse([1, 2, 3, 4, 5])
-
-        With custom status:
-
-        >>> return JSONResponse({"error": "Not found"}, status=404)
-
-    Note:
-        Uses high-performance `msgspec` for serialization.
-        Automatically sets Content-Type to 'application/json'.
-
-    See Also:
-        :class:`Response`: Base response class
-    """
-
-    def __init__(self, data: Any, status: int = 200, **kwargs):
-        body = msgspec.json.encode(data)
-        super().__init__(body, status, content_type="application/json", **kwargs)
+    def __init__(self, data: Any, status: int = 200, headers: dict[str, str] | None = None, **kwargs):
+        body = _JSON_ENCODER.encode(data)
+        if headers is None and not kwargs:
+            self.body = body
+            self.status = status
+            self._cookies = []
+            self._headers_dict = {"content-type": "application/json"}
+        else:
+            super().__init__(body, status, headers=headers, content_type="application/json", **kwargs)
 
 
 class FileResponse(Response):
-    """HTTP response for serving files with proper headers and MIME detection.
+    """HTTP response for serving files with proper headers and MIME detection."""
 
-    Optimized response class for serving static files, downloads, and attachments.
-    Automatically detects MIME types, sets appropriate headers, and handles
-    file serving through the RSGI protocol.
-
-    Args:
-        path: File path as string or Path object
-        filename: Download filename (defaults to basename of path)
-        status: HTTP status code (default: 200)
-        headers: Additional headers (optional)
-
-    Attributes:
-        file_path: Resolved file path as string
-        filename: Filename for Content-Disposition header
-
-    Examples:
-        Serve static file:
-
-        >>> @app.get("/download/<filename>")
-        >>> async def download(request, filename):
-        ...     return FileResponse(f"uploads/{filename}")
-
-        Force download with custom name:
-
-        >>> return FileResponse("report.pdf", filename="monthly_report.pdf")
-
-        Image serving:
-
-        >>> @app.get("/images/<image_id>")
-        >>> async def serve_image(request, image_id):
-        ...     path = f"images/{image_id}.jpg"
-        ...     return FileResponse(path)
-
-    Note:
-        Automatically sets Content-Type based on file extension.
-        Sets Content-Disposition: attachment for download behavior.
-        File path resolution and existence checking is handled by RSGI protocol.
-
-    See Also:
-        :class:`Response`: Base response class
-        :class:`StreamResponse`: For streaming large files
-    """
+    __slots__ = ("file_path", "filename")
 
     def __init__(
         self,
@@ -440,78 +323,38 @@ class FileResponse(Response):
         filename: str | None = None,
         status: int = 200,
         headers: dict[str, str] | None = None,
+        as_attachment: bool = True,
     ):
         self.file_path = str(path)
-        self.filename = filename or os.path.basename(self.file_path)
+        raw_filename = filename or os.path.basename(self.file_path)
+        # Strip CR/LF/null/quotes/path separators to prevent Content-Disposition injection
+        safe_filename = (
+            raw_filename.replace("\r", "")
+            .replace("\n", "")
+            .replace("\x00", "")
+            .replace('"', "")
+            .replace("\\", "_")
+            .replace("/", "_")
+        )
+        self.filename = safe_filename
 
         content_type, _ = mimetypes.guess_type(self.file_path)
         if not content_type:
             content_type = "application/octet-stream"
 
-        headers = headers or {}
-        headers["content-type"] = content_type
-        headers["content-disposition"] = f'attachment; filename="{self.filename}"'
+        headers = dict(headers) if headers else {}
+        if not any(k.lower() == "content-type" for k in headers):
+            headers["content-type"] = content_type
+        if as_attachment and not any(k.lower() == "content-disposition" for k in headers):
+            headers["content-disposition"] = f'attachment; filename="{self.filename}"'
 
         super().__init__("", status, headers)
 
 
 class StreamResponse:
-    """HTTP streaming response for real-time data and large content.
+    """HTTP streaming response for real-time data and large content."""
 
-    Enables streaming HTTP responses for server-sent events, chunked transfer
-    encoding, and progressive content delivery. Ideal for large datasets,
-    real-time updates, and template streaming.
-
-    Args:
-        generator: Async generator function that yields string or bytes chunks
-        status: HTTP status code (default: 200)
-        headers: Additional headers (optional)
-        content_type: MIME type (default: 'text/plain')
-
-    Attributes:
-        generator: Async generator for content chunks
-        status: HTTP status code
-        headers: Response headers dict
-
-    Examples:
-        Server-sent events:
-
-        >>> @app.get("/events")
-        >>> async def stream_events(request):
-        ...     async def event_generator():
-        ...         for i in range(100):
-        ...             yield f"data: Event {i}\\n\\n"
-        ...             await asyncio.sleep(1)
-        ...     return StreamResponse(event_generator(),
-        ...                         content_type="text/event-stream")
-
-        Large data streaming:
-
-        >>> @app.get("/large-csv")
-        >>> async def stream_csv(request):
-        ...     async def csv_generator():
-        ...         yield "id,name,email\\n"
-        ...         async for user in get_all_users_stream():
-        ...             yield f"{user.id},{user.name},{user.email}\\n"
-        ...     return StreamResponse(csv_generator(),
-        ...                         content_type="text/csv")
-
-        Template streaming (with Rust engine):
-
-        >>> async def stream_template():
-        ...     return await app.render_template("large_page.html",
-        ...                                     stream=True,
-        ...                                     data=huge_dataset)
-
-    Note:
-        Generator function must be async and yield string or bytes.
-        Streaming reduces memory usage for large responses.
-        Compatible with template streaming when using Rust engine.
-
-    See Also:
-        :class:`Response`: Standard response class
-        :meth:`Gobstopper.render_template`: Template rendering with streaming
-    """
+    __slots__ = ("generator", "status", "headers")
 
     def __init__(
         self,
@@ -579,4 +422,5 @@ def redirect(location: str, status: int = 302) -> Response:
         :meth:`Gobstopper.url_for`: Build URLs for named routes
         :class:`Response`: Base response class
     """
+    _reject_crlf("redirect location", location)
     return Response("", status=status, headers={"Location": location})

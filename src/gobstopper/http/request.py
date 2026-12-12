@@ -2,13 +2,16 @@
 HTTP Request handling for Gobstopper framework
 """
 
+import ipaddress
+import os
+import re
+import uuid
 import msgspec
 from typing import Any, Optional
 from logging import Logger
 from urllib.parse import parse_qs
-import ipaddress
-import os
-import re
+
+_JSON_DECODER = msgspec.json.Decoder()
 
 try:
     from granian.rsgi import Scope, HTTPProtocol
@@ -106,7 +109,7 @@ class Request:
         "endpoint",
         "view_args",
         "url_rule",
-        "id",
+        "_id",
         "_headers_dict",
         "_args",
         "_cookies",
@@ -116,7 +119,31 @@ class Request:
         "_security",
         "_accept",
         "_trusted_proxy_networks",
+        "trace_id",
+        "span_id",
     )
+
+    @property
+    def id(self) -> str:
+        """Lazily generated request correlation ID (zero cost when unused)."""
+        rid = self._id
+        if rid is None:
+            rid = str(uuid.uuid4())
+            self._id = rid
+        return rid
+
+    @id.setter
+    def id(self, value: str) -> None:
+        self._id = value
+
+    @property
+    def request_id(self) -> str:
+        """Alias for ``self.id`` (request correlation ID)."""
+        return self.id
+
+    @request_id.setter
+    def request_id(self, value: str) -> None:
+        self._id = value
 
     @property
     def csrf_token(self) -> str:
@@ -136,26 +163,12 @@ class Request:
     def __init__(self, scope: Scope, protocol: HTTPProtocol):
         self.scope = scope
         self.protocol = protocol
-        self._body = None
-        self._json = None
-        self._form = None
-        self._files = None
+        self._body = self._json = self._form = self._files = None
         self._multipart_parsed = False
-        # attrs initialized for IDE friendliness; middleware will set real values
-        self.session = None
-        self._session_id = None
-        # Route matching attributes (set by app after routing)
-        self.endpoint = None
+        self.session = self._session_id = self.endpoint = self.url_rule = None
         self.view_args = {}
-        self.url_rule = None
-
-        # Lazy header access - don't pre-compute dict, use Granian's RSGIHeaders directly
-        # This avoids copying and lowercasing all headers on every request
-        self._headers_dict = None
-        self._args = None
-        self._cookies = None
-        self._accept = None
-        self._trusted_proxy_networks = None
+        self._id = self._headers_dict = self._args = self._cookies = self._accept = None
+        self._trusted_proxy_networks = self.app = self.max_body_bytes = self.max_json_depth = self._security = self.trace_id = self.span_id = None
 
     @property
     def client_ip(self) -> str:
@@ -413,9 +426,16 @@ class Request:
             Lazily computed only when accessed for optimal performance.
         """
         if self._headers_dict is None:
-            # Lazy computation - only build dict when needed
             raw_headers = self.scope.headers
-            self._headers_dict = {str(k).lower(): v for k, v in raw_headers.items()}
+            if type(raw_headers) is dict:
+                self._headers_dict = (
+                    {str(k).lower(): v for k, v in raw_headers.items()}
+                    if raw_headers
+                    else {}
+                )
+            else:
+                # Granian RSGIHeaders is already a Rust case-insensitive mapping: zero copy!
+                self._headers_dict = raw_headers
         return self._headers_dict
 
     def _parse_accept(self) -> list[tuple[str, float]]:
@@ -1041,7 +1061,7 @@ class Request:
                 except (TypeError, ValueError):
                     max_limit = None
 
-            if max_limit is not None:
+            if max_limit is not None and max_limit > 0:
                 content_length = self.headers.get("content-length", "")
                 if content_length:
                     try:
@@ -1052,9 +1072,24 @@ class Request:
                     except ValueError:
                         pass
 
+                # When protocol supports async streaming, enforce limit incrementally
+                # so chunked/unbounded bodies cannot exhaust memory before failing.
+                if hasattr(self.protocol, "__aiter__"):
+                    chunks: list[bytes] = []
+                    seen = 0
+                    async for chunk in self.protocol:
+                        seen += len(chunk)
+                        if seen > max_limit:
+                            from .errors import RequestTooLarge
+
+                            raise RequestTooLarge("Request body too large")
+                        chunks.append(chunk)
+                    self._body = b"".join(chunks)
+                    return self._body
+
             body = await self.protocol()
 
-            if max_limit is not None and body and len(body) > max_limit:
+            if max_limit is not None and max_limit > 0 and body and len(body) > max_limit:
                 from .errors import RequestTooLarge
 
                 raise RequestTooLarge("Request body too large")
@@ -1642,19 +1677,59 @@ class Request:
                 return None
             raise BodyValidationError("Empty JSON body")
 
-        # Single-pass decode with model if provided (avoids double parsing)
         try:
             if model is None:
-                # Fast path: decode without model validation
-                return msgspec.json.decode(data)
+                if self._json is not None:
+                    return self._json
+                obj = _JSON_DECODER.decode(data)
+                if self.max_json_depth is not None:
+                    self._check_json_depth(obj)
+                self._json = obj
+                return obj
             else:
-                # Optimized path: single-pass decode and validate using pre-created decoder
-                # Cache the decoder on the model class for reuse across requests
-                if not hasattr(model, "_msgspec_decoder_cache"):
-                    model._msgspec_decoder_cache = msgspec.json.Decoder(model)
-                return model._msgspec_decoder_cache.decode(data)
+                if self.max_json_depth is not None:
+                    raw_obj = _JSON_DECODER.decode(data)
+                    self._check_json_depth(raw_obj)
+                    return msgspec.convert(raw_obj, type=model)
+                decoder = getattr(model, "_msgspec_decoder_cache", None)
+                if decoder is None:
+                    decoder = msgspec.json.Decoder(model)
+                    model._msgspec_decoder_cache = decoder
+                return decoder.decode(data)
         except (msgspec.DecodeError, msgspec.ValidationError) as e:
             raise BodyValidationError(str(e))
+
+    def _check_json_depth(self, obj: Any) -> None:
+        max_depth = getattr(self, "max_json_depth", None)
+        if max_depth is None:
+            return
+        limit = int(max_depth)
+        # Iterative depth check to avoid Python RecursionError on deeply nested payloads
+        stack: list[tuple[Any, int]] = [(obj, 1)]
+        while stack:
+            node, depth = stack.pop()
+            if depth > limit:
+                from .errors import BodyValidationError
+
+                raise BodyValidationError("JSON depth exceeds maximum")
+            if isinstance(node, dict):
+                next_d = depth + 1
+                for v in node.values():
+                    if isinstance(v, (dict, list, tuple)):
+                        stack.append((v, next_d))
+                    elif next_d > limit:
+                        from .errors import BodyValidationError
+
+                        raise BodyValidationError("JSON depth exceeds maximum")
+            elif isinstance(node, (list, tuple)):
+                next_d = depth + 1
+                for v in node:
+                    if isinstance(v, (dict, list, tuple)):
+                        stack.append((v, next_d))
+                    elif next_d > limit:
+                        from .errors import BodyValidationError
+
+                        raise BodyValidationError("JSON depth exceeds maximum")
 
     async def form(
         self, model: type[msgspec.Struct] | None = None

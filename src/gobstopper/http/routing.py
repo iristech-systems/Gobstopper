@@ -9,10 +9,11 @@ Enhancements:
 
 import re
 import inspect
-from typing import Callable, Any
+from typing import Callable, Any, get_type_hints
 from urllib.parse import unquote
 from datetime import datetime
 import uuid as _uuid
+import msgspec
 
 # Converter type: returns (regex, converter_func)
 Converter = tuple[str, Callable[[str], Any]]
@@ -41,20 +42,47 @@ register_converter('path', r".+", lambda s: s)
 class RouteHandler:
     """Single route handler with pattern matching and converters"""
 
+    __slots__ = (
+        "pattern",
+        "handler",
+        "endpoint_name",
+        "methods",
+        "is_websocket",
+        "is_async",
+        "signature",
+        "_param_annotations",
+        "path_params",
+        "_compiled_param_specs",
+        "_param_coercers",
+        "_body_param",
+        "regex",
+        "middleware",
+        "blueprint_chain",
+        "_cached_middleware_stack",
+        "_compiled_chain",
+        "_trailing_slash",
+    )
+
     def __init__(self, pattern: str, handler: Callable, methods: list[str], is_websocket: bool = False):
         self.pattern = pattern
         self.handler = handler
+        self.endpoint_name: str | None = getattr(handler, "__name__", None)
         self.methods = [m.upper() for m in methods]
         self.is_websocket = is_websocket
-        # Cache handler signature to avoid per-request inspect cost
+        self.is_async = inspect.iscoroutinefunction(handler)
+        self._trailing_slash = pattern.endswith("/") and pattern != "/"
+        # Cache handler signature & resolved type hints (supports PEP 563 `from __future__ import annotations`)
         try:
             self.signature = inspect.signature(handler)
-            # Pre-extract parameter annotations for faster coercion
-            self._param_annotations = {
-                name: param.annotation
-                for name, param in self.signature.parameters.items()
-                if param.annotation != inspect._empty
-            }
+            try:
+                resolved_hints = get_type_hints(handler)
+            except Exception:
+                resolved_hints = {}
+            self._param_annotations: dict[str, Any] = {}
+            for name, param in self.signature.parameters.items():
+                ann = resolved_hints.get(name, param.annotation)
+                if ann != inspect._empty:
+                    self._param_annotations[name] = ann
         except Exception:
             self.signature = None
             self._param_annotations = {}
@@ -65,7 +93,31 @@ class RouteHandler:
         self.middleware: list[tuple[Callable, int]] = []  # per-route middleware with priority
         self.blueprint_chain: list[Any] = []  # filled by app.register_blueprint
         self._cached_middleware_stack: list[tuple[Callable, int]] | None = None  # pre-computed middleware chain
+        self._compiled_chain: Callable | None = None  # pre-compiled middleware+handler pipeline
         self._compile_pattern()
+
+        # Pre-compute path parameter coercers (only for params without explicit converter or string coercion)
+        coercers: list[tuple[str, Callable[[str], Any]]] = []
+        path_param_set = set(self.path_params)
+        for name, ann in self._param_annotations.items():
+            if name == "request" or name not in path_param_set:
+                continue
+            if ann is int:
+                coercers.append((name, int))
+            elif ann is _uuid.UUID or (hasattr(ann, "__name__") and ann.__name__ == "UUID"):
+                coercers.append((name, _uuid.UUID))
+            elif hasattr(ann, "__name__") and ann.__name__ == "date":
+                coercers.append((name, lambda s: datetime.strptime(s, "%Y-%m-%d").date()))
+        self._param_coercers: tuple[tuple[str, Callable[[str], Any]], ...] = tuple(coercers)
+
+        # Pre-resolve optional msgspec.Struct body parameter once at registration
+        self._body_param: tuple[str, type[msgspec.Struct]] | None = None
+        for name, ann in self._param_annotations.items():
+            if name == "request" or name in path_param_set:
+                continue
+            if inspect.isclass(ann) and issubclass(ann, msgspec.Struct):
+                self._body_param = (name, ann)
+                break
     
     def use(self, middleware: Callable, priority: int = 0):
         """Attach a middleware to this route. Higher priority runs earlier (outer)."""

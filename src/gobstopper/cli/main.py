@@ -843,7 +843,7 @@ else:
     @click.option("--host", "-h", default=None, help="Host to bind to")
     @click.option("--port", "-p", default=None, type=int, help="Port to bind to")
     @click.option("--workers", "-w", default=None, type=int, help="Number of workers")
-    @click.option("--reload", "-r", is_flag=True, help="Enable auto-reload")
+    @click.option("--reload/--no-reload", "-r", default=None, help="Enable/disable auto-reload")
     @click.option(
         "--threads", "-t", default=None, type=int, help="Number of threads per worker"
     )
@@ -906,6 +906,13 @@ else:
         help="Environment file to load",
     )
     @click.option(
+        "--http",
+        "http_mode",
+        default=None,
+        type=click.Choice(["auto", "1", "2"]),
+        help="HTTP protocol mode (auto, 1, 2)",
+    )
+    @click.option(
         "--dev",
         "-d",
         is_flag=True,
@@ -916,7 +923,7 @@ else:
         host: Optional[str],
         port: Optional[int],
         workers: Optional[int],
-        reload: bool,
+        reload: Optional[bool],
         threads: Optional[int],
         config: Optional[str],
         ssl_cert: Optional[str],
@@ -932,6 +939,7 @@ else:
         lifetime: Optional[str],
         uds: Optional[str],
         env_file: Optional[str],
+        http_mode: Optional[str],
         dev: bool,
     ):
         """Run Gobstopper application with Granian server (Flask-like interface)
@@ -983,10 +991,12 @@ else:
         threads = threads or config_data.get("threads", 1)
         loop = loop or config_data.get("loop", "auto")
 
-        # Logging
+        # Logging: access log defaults to True in --dev, False in production for max throughput
         log_level = log_level or config_data.get("log_level", "info")
         if access_log is None:
-            access_log = config_data.get("access_log", True)
+            access_log = config_data.get("access_log", bool(dev))
+
+        http_mode = http_mode or config_data.get("http", "auto")
 
         # SSL
         ssl_cert = ssl_cert or config_data.get("ssl_cert")
@@ -1049,28 +1059,22 @@ else:
                 )
                 loop = "asyncio"
 
-        # Detect platform and set runtime mode
-        machine = platform.machine().lower()
+        # Runtime mode: single-threaded Tokio per worker is fastest for async Python with threads=1
         runtime_mode = config_data.get("runtime_mode")
         if not runtime_mode:
-            if machine in ("arm64", "aarch64"):
-                runtime_mode = "st"  # Single-threaded for ARM (Apple Silicon)
-                click.echo(
-                    f"🍎 Detected ARM architecture ({machine}), using single-threaded mode"
-                )
+            if threads == 1:
+                runtime_mode = "st"
             else:
-                runtime_mode = "mt"  # Multi-threaded for x86_64
-                click.echo(
-                    f"💻 Detected x86_64 architecture, using multi-threaded mode"
-                )
-        else:
-            click.echo(f"⚙️  Using configured runtime mode: {runtime_mode}")
+                runtime_mode = "mt"
+        click.echo(f"⚙️  Using runtime mode: {runtime_mode}")
 
         # Build granian command
         cmd = [
             "granian",
             "--interface",
             "rsgi",
+            "--http",
+            http_mode,
             "--host",
             host,
             "--port",

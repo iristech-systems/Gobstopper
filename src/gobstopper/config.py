@@ -71,6 +71,8 @@ class SecurityConfig:
     cookie_max_age: int = 3600
     session_storage_type: str = "file"  # file, memory, sql, redis
     session_storage_path: Optional[str] = None
+    trust_forwarded_headers: bool = False
+    trusted_proxies: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -178,7 +180,7 @@ class Config:
     """
 
     env: str = "development"
-    debug: bool = True
+    debug: bool = False
     server: ServerConfig = field(default_factory=ServerConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
     cors: CORSConfig = field(default_factory=CORSConfig)
@@ -497,6 +499,16 @@ class Config:
 
             if not self.security.cookie_secure:
                 issues.append("WARNING: cookie_secure should be True in production")
+
+            if self.security.session_storage_type == "file":
+                issues.append(
+                    "WARNING: file session storage is single-node only; prefer redis or sql in production"
+                )
+
+            if self.cors.enabled and self.cors.allow_credentials and "*" in self.cors.allow_origins:
+                issues.append(
+                    "CRITICAL: CORS allow_credentials=True cannot be combined with wildcard '*'"
+                )
 
             if self.templates.auto_reload:
                 issues.append("WARNING: template auto_reload should be False in production")
