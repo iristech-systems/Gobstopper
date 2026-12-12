@@ -1,15 +1,15 @@
 [project]
 name = "gobstopper"
-version = "0.5.0"
-description = "A simple wrapper delivering complete web framework power - like Wonka's Gobstopper, wrapping RSGI complexity into Flask-like simplicity"
+version = "0.6.0"
+description = "Enterprise-grade, Rust-accelerated RSGI async web framework for Python — Flask-like ergonomics at bare-metal Granian speeds with OpenAPI 3.2 and MCP 2026-07-28"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [
     {name = "Gobstopper Framework Team"}
 ]
-keywords = ["web", "framework", "async", "rsgi", "granian", "background-tasks"]
+keywords = ["web", "framework", "async", "rsgi", "granian", "rust", "openapi", "mcp", "msgspec"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Environment :: Web Environment",
     "Framework :: AsyncIO",
     "Intended Audience :: Developers",

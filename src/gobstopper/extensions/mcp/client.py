@@ -213,7 +213,7 @@ class MCPClient:
                 "capabilities": {},
                 "clientInfo": {
                     "name": "gobstopper-mcp-client",
-                    "version": "0.5.0",
+                    "version": "0.6.0",
                 },
             },
         )

@@ -131,7 +131,7 @@ from . import extensions as extensions  # re-export subpackage for convenience
 # Testing utilities — not imported by default (keep test code out of prod paths)
 # Use: from gobstopper.testing import TestClient
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 __author__ = "Gobstopper Framework Team"
 __license__ = "MIT"
 

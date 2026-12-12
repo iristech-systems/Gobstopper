@@ -1,5 +1,70 @@
 # Changelog
 
+## [0.6.0] - 2026-12-12
+
+Enterprise hardening, Rust Core v2 rewrite, bare-metal RSGI hot-path performance, distributed multi-worker backends, OpenAPI 3.1/3.2 + typed HTTP primitives, and latest MCP (`2025-11-25` / `2026-07-28`) support.
+
+### Security Hardening (P0/P1)
+
+- **Sessions & Cookies**:
+  - Enforced strict session ID format validation (`^[A-Za-z0-9_-]{16,128}$`), `is_relative_to()` path containment, and atomic `0o600` temp-file writes in `FileSessionStorage`.
+  - Bounded `MemorySessionStorage` with LRU eviction (`max_sessions=10_000`) and validated SQL table identifiers in `PostgresSessionStorage`.
+  - Defaulted `SecurityMiddleware` to `sign_session_id=True`, fail-closed in `ENV=production` without `secret_key`, eliminated session fixation, fixed cookie rotation in `regenerate_session_id()`, and added nested session mutation detection via `msgspec` snapshots.
+- **CORS, Static Files & HTTP Protocol**:
+  - Rejected `CORSMiddleware(origins=["*"], allow_credentials=True)`, prevented credential leaks to disallowed origins, and added `Vary: Origin`.
+  - Closed sibling-directory prefix bypasses, symlink escapes, and percent-encoded path traversal across `StaticFileMiddleware`, `RustStaticMiddleware`, `RustStaticHandler`, and `send_from_directory`.
+  - Moved `msgspec.Struct` body decoding and path coercion *after* middleware (`LimitsMiddleware`, CSRF, auth) and `before_request` hooks.
+  - Enforced streaming chunked `max_body_bytes`, iterative `max_json_depth`, CRLF header injection guards on `set_cookie`/`redirect`, `Content-Disposition` filename sanitization, open-redirect blocking (`//evil.com`) on trailing-slash 308s, sensitive header redaction in 500 logs, and non-debug exception suppression.
+- **XSS & Injection**:
+  - Removed unsafe Jinja2 `tojson` override; blocked `javascript:`/unsafe schemes and `</script>` breakouts in `Datastar.redirect` and `script_tag`.
+  - Hardened Mission Control Dashboard with constant-time `hmac.compare_digest`, Bearer/`X-Gobstopper-Token` header auth, `JSONResponse` 403s, and DOM escaping; made dashboard opt-in by default when `debug=False`.
+  - Fixed Loguru format-string injection on `request_id` via `patcher` + `{extra[request_id]}` and added `GOBSTOPPER_LOG_FORMAT=json`.
+- **MCP Security**:
+  - Fixed P0 auth bypass where `attach_mcp_docs` overwrote `GET /mcp` with an unauthenticated manifest route; moved manifest to `{path}/manifest.json` and guarded `/ui` and `/manifest.json` with the same auth & RBAC checks.
+  - Added mandatory `Origin` header validation (DNS rebinding protection -> `403`).
+  - Escaped all HTML/JS outputs in `docs.py` and extended `ComponentAuth` RBAC to URI templates, `prompts/get`, and `*/list` filtering.
+
+### Rust Core v2 & RSGI Performance
+
+- **Rust Core v2 (`rust/gobstopper_core_rs/`)**:
+  - Stripped unused crates (`tera`, `tokio`, `notify`, `dashmap`, `regex`, `serde`, `serde_json`, `pythonize`), removed `src/json.rs`, and enabled thin LTO (`maturin develop --release` builds in ~2.2s).
+  - Rewrote `routing.rs` with O(1) per-method static `HashMap` lookup, backtracking typed dynamic trie (`int`/`uuid`/`date`/`str`/`path`), zero-allocation byte validators, working `<path:rest>` tail wildcards, and segment-level percent decoding (blocking `%2F` smuggling).
+  - Rewrote `static_files.rs` with canonical root containment, GIL-free (`py.allow_threads`) disk I/O + SHA-256 ETags, bounded FIFO cache across both `serve()` and `serve_adv()`, and RFC `Accept-Encoding` `q=0` handling.
+- **Zero-Overhead RSGI Hot Path**:
+  - Pre-compiled per-route RSGI dispatch pipelines and switched `__rsgi__` to synchronous coroutine delegation.
+  - Standardized `Request`, `Response`, `RouteHandler`, sessions, cache, and tasks on `__slots__` and `msgspec.json`.
+  - In-process benchmarks: Static JSON **1.31M+ req/s** (`0.76 µs/req`, ~11× faster), Static text **1.50M req/s**, `<int>` **736k req/s**, POST `msgspec.Struct` **506k req/s**, `RustStaticMiddleware` **208k req/s** (22× faster).
+  - Live Granian RSGI HTTP/1.1 (1 worker, uvloop, 32 conns): **85.5k req/s** (**99.9% of bare-metal Granian**).
+- **Non-Blocking Async I/O**:
+  - Added `FileStorage.save_async()`, hardened `secure_filename()`, offloaded DuckDB `TaskStorage` via `asyncio.to_thread` + `RLock` + `commit()` fix, bounded `MemoryCacheStore` LRU + async singleflight, bounded `TokenBucketLimiter`, and user-scoped `idempotency` with per-key `asyncio.Lock`.
+  - Fixed `RequestIDMiddleware` `__slots__` crash, `_apply_middleware` double-invocation, `mount()` RSGI scope proxy, WebSocket `broadcast_to_room` set-iteration race + `send_text` >64KB UTF-8 frame corruption, and `SSEStream` content-type overwrite.
+
+### Enterprise Infrastructure & Observability
+
+- **Slim Core Dependencies (`pyproject.toml`)**: Moved non-core deps (`aiohttp`, `anyio`, `pyecharts`, `psutil`, `surrealengine`, `click`) into optional extras (`dashboard`, `eda`, `otel`, `reload`, `cli`); added `markupsafe>=2.1.0`.
+- **Production Config & Readiness**: Wired `Config` into `Gobstopper(config=...)` with fail-fast `CRITICAL:` validation in `env="production"`, `trust_forwarded_headers`/`trusted_proxies`, and concurrent `app.add_readiness_check(name, fn, timeout=...)` probes on `/ready`.
+- **Distributed Multi-Worker Backends**:
+  - `RedisTokenBucketLimiter` (atomic Lua script + `fail_open`) and async-aware `@rate_limit()`.
+  - `AsyncRedisCacheStore` (`msgspec.json` + `SCAN` prefix invalidation) and native async L2 awaiting in `CacheFacade`.
+  - `PostgresTaskStorage` (`asyncpg` + `SELECT ... FOR UPDATE SKIP LOCKED`) with multi-worker `TaskQueue` support (`is_distributed=True`).
+  - `RedisPubSubBroker` for cross-worker `WebSocketManager` room and global broadcasts.
+- **`ObservabilityMiddleware`**: Built-in W3C `traceparent` parsing/propagation (`request.trace_id`/`request.span_id`), optional OpenTelemetry SERVER spans, optional structured JSON access logs, and zero-dep low-cardinality Prometheus `/metrics` (`gobstopper_http_requests_total`, duration histogram, in-flight gauge).
+- **CI & Test Suite**: Added 61-test `pytest` suite (`tests/`) and Python 3.10–3.13 + Rust Core v2 GitHub Actions workflow (`.github/workflows/ci.yml`).
+
+### Shared Schema Engine, Typed HTTP Primitives & OpenAPI 3.1/3.2
+
+- Added shared JSON Schema 2020-12 `SchemaEngine` (`gobstopper.core.schemas`) backed by `msgspec.json.schema_components` (cycle-safe recursive models, `msgspec.Meta`, `rename`, `UNSET`, `datetime`/`UUID`/`Decimal`/`Path`/`IPv4/IPv6`/`set`/`tuple` `prefixItems`, `Annotated`, `NotRequired`, `bool`-safe `Literal`/`Enum`).
+- Added typed HTTP parameter descriptors (`Query`, `Header`, `Cookie`, `Path`, `Body`) for single-source-of-truth runtime 422 Problem Details validation and OpenAPI schema generation, plus `<float:...>` converter and `@app.query(...)` (OpenAPI 3.2 `QUERY`).
+- Upgraded OpenAPI extension to 3.1 / 3.2: automatic signature/body/return/docstring introspection, merged path parameters, unique `operationId`s, internal-route exclusion in `auto` mode, streaming `itemSchema` (`@response(..., item_model=...)`), `webhooks`, `jsonSchemaDialect`, security scheme builders, `PROBLEM_DETAILS_SCHEMA`, and HTML-escaped **Scalar** (`/scalar`), ReDoc, and Elements UIs.
+
+### MCP Latest & Greatest (`2025-11-25` / `2026-07-28`)
+
+- Upgraded `MCPServer` and Streamable HTTP transport to negotiate `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
+- Added `2026-07-28` Stateless Core (`MCP-Protocol-Version`, `Mcp-Method`, `_meta` version negotiation), Streamable HTTP `POST` JSON/SSE progress & log streaming, `GET` SSE stream, `DELETE` session close, and `202 Accepted` for JSON-RPC notifications.
+- Unified MCP `inputSchema` & `outputSchema` on `SchemaEngine` with dual `structuredContent` + text `content`, `ToolAnnotations`, `Icon`, rich content primitives (`TextContent`, `ImageContent`, `AudioContent`, `ResourceLink`, `EmbeddedResource`), binary resource `blob`s, `MCPContext` (`auth`, `report_progress`, `log`, `elicit`, `elicit_url`, `sample`), `ping`, `resources/templates/list`, `logging/setLevel`, `completion/complete`, and cursor pagination.
+- Added OAuth 2.1 / RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`), RFC 8707 audience checks, `WWW-Authenticate` `401`/`403` challenges, opt-in MCP Tasks extension (`mcp.enable_tasks()`), and OpenAPI-to-MCP route projection (`mcp.expose_routes(app)`).
+- Wired `MiddlewareChain`, `Provider`s, and `Transform`s into `MCPServer`; fixed `MCPCache` nested-argument hashing and `MCPRateLimiter` messages; rewrote `STDIOTransport` on a persistent asyncio event loop; made `MCPClient` non-blocking with SSE parsing.
+
 ## [0.5.0] - 2026-04-18
 
 ### Security + HTTP hardening
