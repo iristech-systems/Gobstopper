@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.6.1] - 2026-12-12
+
+Native RSGI `sentry-sdk` integration (`gobstopper[sentry]`) plus code quality, reliability, and security polish from full SonarQube analysis (**0 Bugs, 0 Vulnerabilities, 0 Code Smells, 0 Security Hotspots** — all **A** ratings).
+
+### Added
+
+- **Native RSGI Sentry SDK Integration (`gobstopper.middleware.sentry`, `gobstopper[sentry]`)**:
+  - Added `SentryMiddleware` (exported from `gobstopper` and `gobstopper.middleware`) with per-request `isolation_scope()` (plus v1 `push_scope()` fallback), `sentry-trace`/`baggage` distributed tracing (`continue_trace` + low-cardinality `http.server` transactions keyed by `request.url_rule`), automatic header/PII redaction (`send_default_pii=False` by default), and smart capture of unhandled exceptions + 5xx `HTTPException`s (ignoring 4xx responses, client disconnects, and `CancelledError`).
+  - Added `init_sentry(...)` one-liner setup helper, `capture_task_exception(...)` background task error reporter, and optional `sentry = ["sentry-sdk>=2.0.0"]` extra in `pyproject.toml`.
+
+### Fixes & Improvements
+
+- **MCP Embedding Pipeline (`gobstopper.extensions.mcp.embedding`)**: Replaced remaining deprecated `datetime.utcnow()` calls with timezone-aware `datetime.now(timezone.utc)` and tracked background pipeline tasks in `KnowledgeMCP._background_tasks` with done-callback cleanup to prevent premature GC.
+- **Task Queue (`gobstopper.tasks.queue`)**: Re-raised `asyncio.CancelledError` cleanly in `_worker()` and replaced `asyncio.sleep()` polling in `_worker()` and `_heartbeat_loop()` with `asyncio.wait_for(event.wait(), timeout=...)` for instant shutdown wakeup.
+- **Cache SWR (`gobstopper.cache`)**: Retained strong references to stale-while-revalidate background refresh tasks in `CacheFacade._bg_tasks` with done-callback cleanup.
+- **Schema & OpenAPI (`gobstopper.core.schemas`, `gobstopper.extensions.openapi`)**: Eliminated backtracking regexes in `parse_docstring_sections()` with linear line-by-line parsing and simplified `DataclassesAdapter.to_json_schema()` and `TypedDictAdapter.to_json_schema()` to single-return cycle-safe flows.
+- **Template Validator (`gobstopper.templates.validator`)**: Enabled `Environment(autoescape=True)` and replaced super-linear backtracking regexes with bounded linear scans.
+- **HTTP Request (`gobstopper.http.request`)**: Simplified redundant identical-branch conditionals in `json()`, `form()`, and `multipart()`.
+- **CLI (`gobstopper.cli.main`)**: Replaced hardcoded `"8.8.8.8"` in `detect_local_ip()` with `socket.getaddrinfo(socket.gethostname(), ...)` and optional `GOBSTOPPER_PROBE_HOST` fallback.
+- **Examples, Templates & Tooling**: Updated example apps (`example_mcp_app.py`, `example_app.py`, `reproduce_error.py`), benchmarks (`bench_granian_live.py` async subprocesses), CSS (`static/css/main.css`), HTML accessibility (`templates/base.html`), added verified SHA-384 SRI hashes to CDN scripts (`dashboard.html`, `examples/templates/charts_*.html`), added `sonar-project.properties`, and added `pytest-cov` to dev dependencies.
+
 ## [0.6.0] - 2026-12-12
 
 Enterprise hardening, Rust Core v2 rewrite, bare-metal RSGI hot-path performance, distributed multi-worker backends, OpenAPI 3.1/3.2 + typed HTTP primitives, and latest MCP (`2025-11-25` / `2026-07-28`) support.

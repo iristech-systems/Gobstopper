@@ -45,6 +45,7 @@ htmlcov/
 .cache
 nosetests.xml
 coverage.xml
+.scannerwork/
 *.cover
 *.py,cover
 .hypothesis/

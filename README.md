@@ -51,7 +51,7 @@ Single worker, `uvloop`, 32 concurrent keep-alive connections, macOS ARM64, Pyth
 - **Typed HTTP Primitives & OpenAPI 3.1 / 3.2**: Single-source-of-truth `Query`, `Header`, `Cookie`, `Path`, `Body` descriptors with runtime RFC 9457 (`422`) validation, shared JSON Schema 2020-12 `SchemaEngine`, `QUERY` HTTP method, streaming `itemSchema` (SSE / JSONL), `webhooks`, and built-in **Scalar**, ReDoc, and Stoplight Elements UIs.
 - **Latest MCP (`2025-11-25` & `2026-07-28`)**: Stateless Core + Streamable HTTP (JSON & SSE progress/log streaming), auto-generated `inputSchema`/`outputSchema` + `structuredContent`, `ToolAnnotations`, `MCPContext`, OAuth 2.1 + RFC 9728 Protected Resource Metadata, `Origin` DNS-rebinding defense, opt-in MCP Tasks extension, and `mcp.expose_routes(app)` OpenAPI-to-MCP projection.
 - **Multi-Worker Distributed Backends**: `RedisTokenBucketLimiter` (atomic Lua), `AsyncRedisCacheStore` (L2 + `SCAN` invalidation), `PostgresTaskStorage` (`SELECT ... FOR UPDATE SKIP LOCKED`), and `RedisPubSubBroker` for cross-worker WebSockets.
-- **Built-in Observability**: `ObservabilityMiddleware` with W3C `traceparent` propagation, optional OpenTelemetry SERVER spans, structured JSON access logs, and zero-dependency low-cardinality Prometheus `/metrics`.
+- **Built-in Observability & Error Tracking**: `ObservabilityMiddleware` (W3C `traceparent`, optional OpenTelemetry SERVER spans, structured JSON access logs, low-cardinality Prometheus `/metrics`) and native RSGI `SentryMiddleware` (`gobstopper[sentry]`) with per-request isolated scopes, distributed `sentry-trace`/`baggage` tracing, and redacted request headers.
 
 ---
 
@@ -75,6 +75,7 @@ uv add "gobstopper[all]"
 | `redis` | `redis>=5.0` | Distributed sessions, rate limiter, L2 cache, WebSocket Pub/Sub |
 | `postgres` | `asyncpg>=0.29` | Distributed `SKIP LOCKED` task queue & SQL sessions |
 | `otel` | `opentelemetry-api>=1.25` | OpenTelemetry SERVER spans in `ObservabilityMiddleware` |
+| `sentry` | `sentry-sdk>=2.0` | Native RSGI error tracking & distributed tracing (`SentryMiddleware`) |
 | `templates` | `jinja2>=3.1` | Async Jinja2 template rendering |
 | `tasks` | `duckdb>=0.9` | Local single-node embedded persistent task queue |
 | `cli` | `click>=8.0` | `gobstopper run`, `init`, `generate`, and migration CLI |
@@ -260,6 +261,9 @@ app.add_middleware(RequestIDMiddleware(), priority=100)
 obs = ObservabilityMiddleware(service_name="orders-api", access_log=True)
 app.add_middleware(obs, priority=95)
 obs.mount_metrics(app, path="/metrics", auth_token=os.environ.get("METRICS_TOKEN"))
+
+# Optional native RSGI Sentry integration (pip install "gobstopper[sentry]")
+# app.add_middleware(init_sentry(dsn=os.environ["SENTRY_DSN"], traces_sample_rate=0.2), priority=96)
 
 app.add_middleware(LimitsMiddleware(max_body_bytes=2_000_000, timeout_s=15.0), priority=90)
 app.add_middleware(

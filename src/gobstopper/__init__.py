@@ -91,6 +91,7 @@ from .middleware import (
     RequestIDMiddleware,
     ObservabilityMiddleware,
     CompressionMiddleware,
+    SentryMiddleware,
 )
 from .sessions.storage import BaseSessionStorage, AsyncBaseSessionStorage
 from .sessions.memory_storage import MemorySessionStorage
@@ -144,7 +145,7 @@ from . import extensions as extensions  # re-export subpackage for convenience
 # Testing utilities — not imported by default (keep test code out of prod paths)
 # Use: from gobstopper.testing import TestClient
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 __author__ = "Gobstopper Framework Team"
 __license__ = "MIT"
 
@@ -193,6 +194,7 @@ __all__ = [
     "RequestIDMiddleware",
     "ObservabilityMiddleware",
     "CompressionMiddleware",
+    "SentryMiddleware",
     # Session Storage (AsyncRedisSessionStorage and PostgresSessionStorage require additional dependencies)
     "BaseSessionStorage",
     "AsyncBaseSessionStorage",
