@@ -29,32 +29,29 @@ class TypedDictAdapter:
 
     def to_json_schema(self, tp: Any, registry: TypeRegistry) -> dict[str, Any]:
         name = _stable_name(tp)
-        ref = {"$ref": f"#/components/schemas/{name}"}
-        if name in registry.components or name in registry._in_progress:
-            return ref
-
-        registry._in_progress.add(name)
-        try:
-            annotations = getattr(tp, "__annotations__", {}) or {}
+        if name not in registry.components and name not in registry._in_progress:
+            registry._in_progress.add(name)
             try:
-                type_hints = get_type_hints(tp, include_extras=True)
-            except Exception:
-                type_hints = annotations
+                annotations = getattr(tp, "__annotations__", {}) or {}
+                try:
+                    type_hints = get_type_hints(tp, include_extras=True)
+                except Exception:
+                    type_hints = annotations
 
-            properties: dict[str, Any] = {}
-            required: list[str] = []
-            req = set(getattr(tp, "__required_keys__", set()))
-            opt = set(getattr(tp, "__optional_keys__", set()))
+                properties: dict[str, Any] = {}
+                required: list[str] = []
+                req = set(getattr(tp, "__required_keys__", set()))
+                opt = set(getattr(tp, "__optional_keys__", set()))
 
-            for field_name, atype in type_hints.items():
-                properties[field_name] = registry.resolve_schema(atype)
-                if field_name in req or (not req and field_name not in opt):
-                    required.append(field_name)
+                for field_name, atype in type_hints.items():
+                    properties[field_name] = registry.resolve_schema(atype)
+                    if field_name in req or (not req and field_name not in opt):
+                        required.append(field_name)
 
-            schema: dict[str, Any] = {"type": "object", "properties": properties}
-            if required:
-                schema["required"] = required
-            registry.components[name] = schema
-            return ref
-        finally:
-            registry._in_progress.discard(name)
+                schema: dict[str, Any] = {"type": "object", "properties": properties}
+                if required:
+                    schema["required"] = required
+                registry.components[name] = schema
+            finally:
+                registry._in_progress.discard(name)
+        return {"$ref": f"#/components/schemas/{name}"}

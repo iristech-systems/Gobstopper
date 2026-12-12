@@ -20,35 +20,32 @@ class DataclassesAdapter:
 
     def to_json_schema(self, tp: Any, registry: TypeRegistry) -> dict[str, Any]:
         name = _stable_name(tp)
-        ref = {"$ref": f"#/components/schemas/{name}"}
-        if name in registry.components or name in registry._in_progress:
-            return ref
-
-        registry._in_progress.add(name)
-        try:
+        if name not in registry.components and name not in registry._in_progress:
+            registry._in_progress.add(name)
             try:
-                hints = get_type_hints(tp, include_extras=True)
-            except Exception:
-                hints = getattr(tp, "__annotations__", {}) or {}
+                try:
+                    hints = get_type_hints(tp, include_extras=True)
+                except Exception:
+                    hints = getattr(tp, "__annotations__", {}) or {}
 
-            props: dict[str, Any] = {}
-            required: list[str] = []
-            for f in dc.fields(tp):
-                ft = hints.get(f.name, f.type)
-                field_schema = registry.resolve_schema(ft)
-                if f.default is not dc.MISSING:
-                    ok, safe = _json_safe_default(f.default)
-                    if ok:
-                        field_schema = dict(field_schema)
-                        field_schema["default"] = safe
-                elif f.default_factory is dc.MISSING:
-                    required.append(f.name)
-                props[f.name] = field_schema
+                props: dict[str, Any] = {}
+                required: list[str] = []
+                for f in dc.fields(tp):
+                    ft = hints.get(f.name, f.type)
+                    field_schema = registry.resolve_schema(ft)
+                    if f.default is not dc.MISSING:
+                        ok, safe = _json_safe_default(f.default)
+                        if ok:
+                            field_schema = dict(field_schema)
+                            field_schema["default"] = safe
+                    elif f.default_factory is dc.MISSING:
+                        required.append(f.name)
+                    props[f.name] = field_schema
 
-            schema: dict[str, Any] = {"type": "object", "properties": props}
-            if required:
-                schema["required"] = required
-            registry.components[name] = schema
-            return ref
-        finally:
-            registry._in_progress.discard(name)
+                schema: dict[str, Any] = {"type": "object", "properties": props}
+                if required:
+                    schema["required"] = required
+                registry.components[name] = schema
+            finally:
+                registry._in_progress.discard(name)
+        return {"$ref": f"#/components/schemas/{name}"}

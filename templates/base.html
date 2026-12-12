@@ -42,7 +42,7 @@
     <!-- Tasks Modal -->
     <div id="tasksModal" class="modal">
         <div class="modal-content">
-            <span class="close" onclick="closeTasksModal()">&times;</span>
+            <button type="button" class="close" aria-label="Close tasks modal" onclick="closeTasksModal()">&times;</button>
             <h2>Background Tasks</h2>
             <div class="task-controls">
                 <button onclick="queueEmailTask()">Queue Email Task</button>
@@ -57,11 +57,12 @@
     <!-- WebSocket Demo Modal -->
     <div id="websocketModal" class="modal">
         <div class="modal-content">
-            <span class="close" onclick="closeWebSocketModal()">&times;</span>
+            <button type="button" class="close" aria-label="Close WebSocket modal" onclick="closeWebSocketModal()">&times;</button>
             <h2>WebSocket Demo</h2>
             <div class="websocket-controls">
                 <button id="connectBtn" onclick="connectWebSocket()">Connect</button>
                 <button id="disconnectBtn" onclick="disconnectWebSocket()" disabled>Disconnect</button>
+                <label for="messageInput">Message</label>
                 <input type="text" id="messageInput" placeholder="Enter message..." disabled>
                 <button id="sendBtn" onclick="sendMessage()" disabled>Send</button>
             </div>

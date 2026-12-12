@@ -69,7 +69,7 @@ class TemplateValidator:
         self.jinja_env = None
 
         if HAS_JINJA2:
-            self.jinja_env = Environment()
+            self.jinja_env = Environment(autoescape=True)
 
     
     def log(self, level: str, message: str, **kwargs):
@@ -162,18 +162,18 @@ class TemplateValidator:
         elif file_path.endswith(('.jinja2', '.j2')):
             return TemplateEngine.JINJA2
         
-        # Analyze template syntax patterns
+        # Analyze template syntax patterns (bounded character classes avoid backtracking)
         jinja_patterns = [
-            r'{{.*?\|.*?}}',  # Jinja filters
-            r'{%\s*set\s+',   # Jinja set statements
-            r'{%\s*if\s+.*?\s+is\s+',  # Jinja 'is' tests
-            r'{{.*?\.strftime\(',  # Jinja datetime methods
+            r'\{\{[^{}|]*\|[^{}]*\}\}',  # Jinja filters
+            r'\{%\s*set\s+',   # Jinja set statements
+            r'\{%\s*if\s+[^%]*\bis\b',  # Jinja 'is' tests
+            r'\{\{[^{}]*\.strftime\(',  # Jinja datetime methods
         ]
         
         tera_patterns = [
-            r'{{.*?\|\s*safe\s*}}',  # Tera safe filter
-            r'{%\s*if\s+.*?%}.*?{%\s*else\s*%}.*?{%\s*endif\s*%}',  # Tera if/else/endif
-            r'{{.*?\|\s*default\s*\(value=".*?"\)}}',  # Tera default filter syntax
+            r'\{\{[^{}|]*\|\s*safe\s*\}\}',  # Tera safe filter
+            r'\{%\s*endif\s*%\}',  # Tera endif block
+            r'\{\{[^{}|]*\|\s*default\s*\(\s*value\s*=\s*"[^"]*"\s*\)\s*\}\}',  # Tera default filter syntax
         ]
         
         jinja_score = sum(1 for pattern in jinja_patterns if re.search(pattern, content))
@@ -265,16 +265,17 @@ class TemplateValidator:
         issues = []
         
         # Check for inline if expressions (not compatible with Tera)
-        inline_if_pattern = r'{{.*?\s+if\s+.*?\s+else\s+.*?}}'
-        for match in re.finditer(inline_if_pattern, content):
-            line_num = content[:match.start()].count('\n') + 1
-            issues.append(ValidationIssue(
-                ValidationLevel.WARNING,
-                "Inline if expression found - not compatible with Tera",
-                line=line_num,
-                context=match.group(),
-                suggestion="Use {% if %} blocks instead"
-            ))
+        for match in re.finditer(r'\{\{([^{}]*)\}\}', content):
+            expr = match.group(1)
+            if re.search(r'\bif\b', expr) and re.search(r'\belse\b', expr):
+                line_num = content[:match.start()].count('\n') + 1
+                issues.append(ValidationIssue(
+                    ValidationLevel.WARNING,
+                    "Inline if expression found - not compatible with Tera",
+                    line=line_num,
+                    context=match.group(),
+                    suggestion="Use {% if %} blocks instead"
+                ))
         
         # Check for function calls in templates
         function_call_pattern = r'{{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\(\s*\)\s*}}'
@@ -305,22 +306,25 @@ class TemplateValidator:
             ))
         
         # Check for Jinja2 'is' tests (not available in Tera)
-        is_test_pattern = r'{%\s*if\s+.*?\s+is\s+'
-        if re.search(is_test_pattern, content):
-            line_num = content[:re.search(is_test_pattern, content).start()].count('\n') + 1
-            issues.append(ValidationIssue(
-                ValidationLevel.WARNING,
-                "Jinja2 'is' test found - not supported in Tera",
-                line=line_num,
-                suggestion="Use comparison operators instead"
-            ))
+        for match in re.finditer(r'\{%([^%]*)%\}', content):
+            tag = match.group(1)
+            if re.match(r'^\s*if\b', tag) and re.search(r'\bis\b', tag):
+                line_num = content[:match.start()].count('\n') + 1
+                issues.append(ValidationIssue(
+                    ValidationLevel.WARNING,
+                    "Jinja2 'is' test found - not supported in Tera",
+                    line=line_num,
+                    suggestion="Use comparison operators instead"
+                ))
+                break
         
         # Check for proper default filter usage
-        old_default_pattern = r'{{\s*.*?\s*\|\s*default\s*\(\s*["\'][^"\']*["\']\s*\)\s*}}'
-        new_default_pattern = r'{{\s*.*?\s*\|\s*default\s*\(\s*value\s*=\s*["\'][^"\']*["\']\s*\)\s*}}'
+        old_default_pattern = re.compile(r'\|\s*default\s*\(\s*["\'][^"\']*["\']\s*\)')
+        new_default_pattern = re.compile(r'\|\s*default\s*\(\s*value\s*=\s*["\'][^"\']*["\']\s*\)')
         
-        old_matches = re.findall(old_default_pattern, content)
-        new_matches = re.findall(new_default_pattern, content)
+        expr_blocks = [m.group(1) for m in re.finditer(r'\{\{([^{}]*)\}\}', content)]
+        old_matches = [expr for expr in expr_blocks if old_default_pattern.search(expr)]
+        new_matches = [expr for expr in expr_blocks if new_default_pattern.search(expr)]
         
         if old_matches and not new_matches:
             issues.append(ValidationIssue(

@@ -467,6 +467,7 @@ class CacheFacade:
     _singleflight_lock: threading.Lock = field(default_factory=threading.Lock)
     _singleflight_events: dict[str, threading.Event] = field(default_factory=dict)
     _async_singleflight: dict[str, asyncio.Event] = field(default_factory=dict)
+    _bg_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     l2_failure_count: int = 0
 
     def _version_token(self, namespace: str) -> str:
@@ -838,7 +839,9 @@ class CacheFacade:
                             if self._async_singleflight.get(key) is evt:
                                 self._async_singleflight.pop(key, None)
 
-                    asyncio.create_task(_bg_refresh())
+                    bg_task = asyncio.create_task(_bg_refresh())
+                    self._bg_tasks.add(bg_task)
+                    bg_task.add_done_callback(self._bg_tasks.discard)
                 return entry.value
 
         existing_evt = self._async_singleflight.get(key)

@@ -1299,19 +1299,28 @@ else:
 
 
 def detect_local_ip() -> Optional[str]:
-    """Detect the local network IP address"""
+    """Detect the local network IP address."""
+    import os
     import socket
 
     try:
-        # Use a dummy socket to determine the outward facing interface
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        # Connect to a public DNS server (doesn't actually send data)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return None
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+
+    probe_host = os.environ.get("GOBSTOPPER_PROBE_HOST")
+    if probe_host:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((probe_host, 80))
+                return s.getsockname()[0]
+        except OSError:
+            return None
+
+    return None
 
 
 def print_qr_code(data: str):

@@ -1474,7 +1474,7 @@ class Request:
             body = await self.get_body()
             if body:
                 raise UnsupportedMediaType("Expected multipart/form-data body")
-            return None if model is None else None
+            return None
         # Extract boundary
         boundary = None
         for part in ctype.split(";"):
@@ -1658,7 +1658,7 @@ class Request:
             if body:
                 raise UnsupportedMediaType("Expected application/json body")
             # No body
-            return None if model is None else None
+            return None
         else:
             raise UnsupportedMediaType("Expected application/json body")
 
@@ -1827,7 +1827,7 @@ class Request:
                 raise UnsupportedMediaType(
                     "Expected application/x-www-form-urlencoded body"
                 )
-            return None if model is None else None
+            return None
         else:
             # Wrong content type with possible body
             body = await self.get_body()
@@ -1835,7 +1835,7 @@ class Request:
                 raise UnsupportedMediaType(
                     "Expected application/x-www-form-urlencoded body"
                 )
-            return None if model is None else None
+            return None
         # Proper content-type; parse
         try:
             form = await self.get_form()

@@ -551,8 +551,14 @@ async def index(request: Request):
 @app.get("/dashboard")
 async def dashboard(request: Request):
     """Data-intensive dashboard to showcase streaming templates"""
-    import random
+    import secrets
     from datetime import datetime, timedelta
+
+    def _rand_int(low: int, high: int) -> int:
+        return low + secrets.randbelow(high - low + 1)
+
+    def _rand_float(low: float, high: float) -> float:
+        return low + (secrets.randbelow(10_000) / 10_000.0) * (high - low)
 
     # Check if we can use streaming
     rust_templates = (
@@ -572,19 +578,19 @@ async def dashboard(request: Request):
     base_revenue = 250000.0
 
     current_metrics = {
-        "active_users": base_users + random.randint(-5000, 15000),
-        "revenue": base_revenue + random.uniform(-25000, 75000),
-        "conversion_rate": 2.5 + random.uniform(-0.8, 1.2),
-        "page_views": random.randint(800000, 1200000),
-        "api_calls": random.randint(5000000, 8000000),
-        "errors": random.randint(50, 500),
-        "response_time": random.uniform(120, 280),
-        "uptime": 99.9 + random.uniform(-0.5, 0.1),
+        "active_users": base_users + _rand_int(-5000, 15000),
+        "revenue": base_revenue + _rand_float(-25000, 75000),
+        "conversion_rate": 2.5 + _rand_float(-0.8, 1.2),
+        "page_views": _rand_int(800000, 1200000),
+        "api_calls": _rand_int(5000000, 8000000),
+        "errors": _rand_int(50, 500),
+        "response_time": _rand_float(120, 280),
+        "uptime": 99.9 + _rand_float(-0.5, 0.1),
     }
 
     # Calculate changes (simulate previous period comparison)
     def calculate_change():
-        change = random.uniform(-25, 35)
+        change = _rand_float(-25, 35)
         return (
             f"{'+' if change > 0 else ''}{change:.1f}%",
             "up" if change > 0 else "down",
@@ -627,7 +633,7 @@ async def dashboard(request: Request):
                 "value": current_metrics["errors"],
                 "change": calculate_change()[0],
                 "status": "down"
-                if random.random() > 0.3
+                if _rand_float(0.0, 1.0) > 0.3
                 else "up",  # Prefer lower error rates
             },
             {
@@ -635,7 +641,7 @@ async def dashboard(request: Request):
                 "value": f"{current_metrics['response_time']:.0f}ms",
                 "change": calculate_change()[0],
                 "status": "down"
-                if random.random() > 0.4
+                if _rand_float(0.0, 1.0) > 0.4
                 else "up",  # Prefer lower response times
             },
             {
@@ -704,19 +710,19 @@ async def dashboard(request: Request):
 
     # Generate 100+ activity entries to test data-intensive rendering
     for i in range(120):
-        time_ago = random.randint(1, 1440)  # 1 to 1440 minutes ago
+        time_ago = _rand_int(1, 1440)  # 1 to 1440 minutes ago
         if time_ago < 60:
             time_str = f"{time_ago} minute{'s' if time_ago != 1 else ''} ago"
         else:
             hours = time_ago // 60
             time_str = f"{hours} hour{'s' if hours != 1 else ''} ago"
 
-        user_name = random.choice(users)
+        user_name = secrets.choice(users)
         dashboard_data["recent_activity"].append(
             {
                 "user": user_name,
                 "initial": user_name[0].upper(),
-                "action": random.choice(actions),
+                "action": secrets.choice(actions),
                 "time": time_str,
             }
         )
@@ -731,9 +737,9 @@ async def dashboard(request: Request):
         month_name = current_date.strftime("%b %Y")
 
         # Simulate growth trend with some variation
-        growth_factor = 1 + (i * 0.08) + random.uniform(-0.15, 0.25)
-        users = int(base_users * growth_factor * random.uniform(0.8, 1.2))
-        revenue = base_revenue * growth_factor * random.uniform(0.7, 1.3)
+        growth_factor = 1 + (i * 0.08) + _rand_float(-0.15, 0.25)
+        users = int(base_users * growth_factor * _rand_float(0.8, 1.2))
+        revenue = base_revenue * growth_factor * _rand_float(0.7, 1.3)
 
         # Calculate growth rate compared to previous month
         if i > 0:

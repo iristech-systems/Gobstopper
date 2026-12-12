@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -166,36 +165,34 @@ async def _run_load(
     return rps, p50, p95, p99, errors
 
 
-def _start_granian(target: str, port: int) -> subprocess.Popen:
+async def _start_granian(target: str, port: int) -> asyncio.subprocess.Process:
     granian_bin = str(Path(sys.executable).parent / "granian")
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
     env["GOBSTOPPER_LOG_LEVEL"] = "WARNING"
-    return subprocess.Popen(
-        [
-            granian_bin,
-            "--interface",
-            "rsgi",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--workers",
-            "1",
-            "--runtime-threads",
-            "1",
-            "--runtime-mode",
-            "st",
-            "--loop",
-            "uvloop",
-            "--no-access-log",
-            "--log-level",
-            "warning",
-            target,
-        ],
+    return await asyncio.create_subprocess_exec(
+        granian_bin,
+        "--interface",
+        "rsgi",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--workers",
+        "1",
+        "--runtime-threads",
+        "1",
+        "--runtime-mode",
+        "st",
+        "--loop",
+        "uvloop",
+        "--no-access-log",
+        "--log-level",
+        "warning",
+        target,
         env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
     )
 
 
@@ -208,8 +205,8 @@ async def main():
 
     p_raw = _free_port()
     p_gob = _free_port()
-    proc_raw = _start_granian("benchmarks.bench_granian_live:raw_rsgi_app", p_raw)
-    proc_gob = _start_granian("benchmarks.bench_granian_live:gob_app", p_gob)
+    proc_raw = await _start_granian("benchmarks.bench_granian_live:raw_rsgi_app", p_raw)
+    proc_gob = await _start_granian("benchmarks.bench_granian_live:gob_app", p_gob)
 
     try:
         await _wait_ready(p_raw, "/json")
@@ -265,8 +262,8 @@ async def main():
         for p in (proc_raw, proc_gob):
             p.terminate()
             try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+                await asyncio.wait_for(p.wait(), timeout=5)
+            except asyncio.TimeoutError:
                 p.kill()
 
 

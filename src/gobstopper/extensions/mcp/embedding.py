@@ -285,9 +285,17 @@ class KnowledgeMCP:
         self._step_handlers: Dict[PipelineStep, StepHandler] = {}
         self._policies: List[PipelinePolicy] = []
         self._runs: Dict[str, PipelineRun] = {}
+        self._background_tasks: Set[asyncio.Task] = set()
 
         # Register MCP tools
         self._register_tools()
+
+    def _spawn_pipeline_task(self, coro) -> asyncio.Task:
+        """Schedule a pipeline coroutine and keep a strong reference until completion."""
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     def step(self, step: PipelineStep, *, timeout: int = 300, retries: int = 2):
         """Decorator to register a step handler."""
@@ -358,7 +366,7 @@ class KnowledgeMCP:
             self._runs[run.run_id] = run
 
             # Run pipeline
-            asyncio.create_task(self._execute_pipeline(run, source, requested_by))
+            self._spawn_pipeline_task(self._execute_pipeline(run, source, requested_by))
 
             return run.to_output()
 
@@ -400,7 +408,7 @@ class KnowledgeMCP:
                 state.error = None
 
             run.status = RunStatus.PENDING
-            asyncio.create_task(
+            self._spawn_pipeline_task(
                 self._execute_pipeline(
                     run, {"kind": run.source_kind, "value": run.source_value}, {}
                 )
@@ -419,7 +427,7 @@ class KnowledgeMCP:
                 return {"error": f"Cannot cancel run in status: {run.status}"}
 
             run.status = RunStatus.CANCELLED
-            run.completed_at = datetime.utcnow().isoformat()
+            run.completed_at = datetime.now(timezone.utc).isoformat()
 
             # Cancel any pending steps
             for step, state in run.steps.items():
@@ -458,7 +466,7 @@ class KnowledgeMCP:
             run.current_step = step
             state = run.steps[step]
             state.status = StepStatus.RUNNING
-            state.started_at = datetime.utcnow().isoformat()
+            state.started_at = datetime.now(timezone.utc).isoformat()
 
             # Check if previous step succeeded
             prev = step.previous()
@@ -477,7 +485,7 @@ class KnowledgeMCP:
                 result = await self._execute_with_retries(handler, ctx)
                 state.result = result
                 state.status = StepStatus.SUCCEEDED
-                state.completed_at = datetime.utcnow().isoformat()
+                state.completed_at = datetime.now(timezone.utc).isoformat()
 
                 # Run after_step policies
                 step_result = StepResult(
@@ -489,7 +497,7 @@ class KnowledgeMCP:
             except Exception as e:
                 state.status = StepStatus.FAILED
                 state.error = str(e)
-                state.completed_at = datetime.utcnow().isoformat()
+                state.completed_at = datetime.now(timezone.utc).isoformat()
                 run.errors.append(f"{step.value}: {str(e)}")
 
                 for policy in self._policies:
@@ -509,7 +517,7 @@ class KnowledgeMCP:
             else:
                 run.status = RunStatus.FAILED
 
-        run.completed_at = datetime.utcnow().isoformat()
+        run.completed_at = datetime.now(timezone.utc).isoformat()
 
     async def _execute_with_retries(
         self, handler: StepHandler, ctx: PipelineContext

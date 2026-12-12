@@ -996,13 +996,16 @@ class TaskQueue:
                     lease_seconds,
                 )
                 if task_info is None:
-                    await asyncio.sleep(0.2)
-                    continue
+                    try:
+                        await asyncio.wait_for(self.shutdown_event.wait(), timeout=0.2)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
 
                 await self._execute_task(task_info, worker_token, lease_seconds)
 
             except asyncio.CancelledError:
-                break
+                raise
             except Exception as e:
                 print(f"Worker {category}-{worker_id} error: {e}")
 
@@ -1072,8 +1075,13 @@ class TaskQueue:
         stop_heartbeat = asyncio.Event()
 
         async def _heartbeat_loop():
+            interval = max(1, lease_seconds // 3)
             while not stop_heartbeat.is_set():
-                await asyncio.sleep(max(1, lease_seconds // 3))
+                try:
+                    await asyncio.wait_for(stop_heartbeat.wait(), timeout=interval)
+                    break
+                except asyncio.TimeoutError:
+                    pass
                 await self._run_storage(
                     self.storage.renew_lease,
                     task_info.id,

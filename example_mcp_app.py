@@ -22,7 +22,7 @@ import os
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 # Add src to path for local development
@@ -129,7 +129,7 @@ async def create_document(
         "title": title,
         "text": text,
         "author": author,
-        "created_at": datetime.utcnow().isoformat(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
     }
     return {"id": doc_id, "status": "created"}
 
@@ -410,7 +410,7 @@ async def connect_and_index(ctx) -> Dict[str, Any]:
     for chunk_id in chunk_ids:
         if chunk_id in DEMO_DB["chunks"]:
             DEMO_DB["chunks"][chunk_id]["query_ready"] = True
-            DEMO_DB["chunks"][chunk_id]["indexed_at"] = datetime.utcnow().isoformat()
+            DEMO_DB["chunks"][chunk_id]["indexed_at"] = datetime.now(timezone.utc).isoformat()
 
     # Update metrics
     ctx.run.metrics["chunk_count"] = len(chunk_ids)
@@ -463,7 +463,7 @@ def admin_system_status() -> Dict[str, Any]:
     return {
         "status": "healthy",
         "mcp_servers": ["demo", "knowledge", "admin"],
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -534,7 +534,7 @@ async def test_embed(request: Request):
         "title": "Test Document",
         "text": "This is a test document with some content for embedding. " * 20,
         "author": "test",
-        "created_at": datetime.utcnow().isoformat(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
     run = await knowledge_mcp._mcp.server.handle_request(

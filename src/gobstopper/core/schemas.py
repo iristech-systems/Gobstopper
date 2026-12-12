@@ -169,9 +169,17 @@ def parse_docstring_sections(doc: str | None) -> tuple[str, str, dict[str, str]]
     summary = lines[0].strip() if lines else ""
     param_docs: dict[str, str] = {}
 
-    # Parse Sphinx :param name: desc
-    for match in re.finditer(r"^\s*:param\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$", cleaned, re.MULTILINE):
-        param_docs[match.group(1)] = match.group(2).strip()
+    # Parse Sphinx :param name: desc (line-by-line avoids multiline regex backtracking)
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(":param") and ":" in stripped[6:]:
+            rest = stripped[6:]
+            if rest and rest[0] in (" ", "\t"):
+                head, desc = rest.split(":", 1)
+                param_name = head.strip()
+                desc_text = desc.strip()
+                if param_name.isidentifier() and desc_text:
+                    param_docs[param_name] = desc_text
 
     # Parse Google-style Args: / Parameters: block
     in_args = False
@@ -179,20 +187,23 @@ def parse_docstring_sections(doc: str | None) -> tuple[str, str, dict[str, str]]
     desc_lines: list[str] = []
     for line in lines:
         stripped = line.strip()
-        if re.fullmatch(r"(Args|Arguments|Parameters):", stripped):
+        if stripped in ("Args:", "Arguments:", "Parameters:"):
             in_args = True
             current_param = None
             continue
         if in_args:
-            if re.fullmatch(r"(Returns|Raises|Yields|Examples|Example|Note|Notes|See Also):", stripped):
+            if stripped in ("Returns:", "Raises:", "Yields:", "Examples:", "Example:", "Note:", "Notes:", "See Also:"):
                 in_args = False
                 current_param = None
                 continue
-            m = re.match(r"^\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?\s*:\s*(.*)$", line)
-            if m:
-                current_param = m.group(1)
-                param_docs[current_param] = m.group(2).strip()
-            elif current_param and stripped:
+            if line and line[0] in (" ", "\t") and ":" in stripped:
+                head, desc = stripped.split(":", 1)
+                name_part = head.split("(", 1)[0].strip()
+                if name_part.isidentifier():
+                    current_param = name_part
+                    param_docs[current_param] = desc.strip()
+                    continue
+            if current_param and stripped:
                 param_docs[current_param] = (param_docs[current_param] + " " + stripped).strip()
             continue
         if not stripped.startswith(":param") and not stripped.startswith(":return"):
