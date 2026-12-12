@@ -62,10 +62,22 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from ...http.params import Body, Cookie, Header, Param, Path, Query
 from ...http.response import JSONResponse, Response
+from .decorators import (
+    PROBLEM_DETAILS_SCHEMA,
+    api_key_scheme,
+    bearer_auth_scheme,
+    doc,
+    oauth2_scheme,
+    oidc_scheme,
+    param,
+    request_body,
+    response,
+    security,
+)
 from .generator import OpenAPIGenerator, build_default_info
-from .ui import redoc_html, stoplight_elements_html, scalar_html
-from .decorators import doc, response, request_body, param, security
+from .ui import redoc_html, scalar_html, stoplight_elements_html
 
 __all__ = [
     "attach_openapi",
@@ -77,6 +89,20 @@ __all__ = [
     "request_body",
     "param",
     "security",
+    "Param",
+    "Query",
+    "Header",
+    "Cookie",
+    "Path",
+    "Body",
+    "PROBLEM_DETAILS_SCHEMA",
+    "bearer_auth_scheme",
+    "api_key_scheme",
+    "oauth2_scheme",
+    "oidc_scheme",
+    "scalar_html",
+    "redoc_html",
+    "stoplight_elements_html",
 ]
 
 
@@ -103,7 +129,7 @@ class OpenAPIState:
                 'info', 'servers', 'tags', etc.
         """
         self.config = config
-        self._cache: Optional[dict[str, Any]] = None
+        self._cache: dict[str, Any] | None = None
         self.last_validation_warnings: list[str] = []
 
     def invalidate(self):
@@ -132,15 +158,20 @@ def attach_openapi(
     external_docs: dict | None = None,
     components: dict | None = None,
     security: list[dict] | None = None,
+    webhooks: dict | None = None,
+    json_schema_dialect: str | None = None,
     openapi: str = DEFAULT_OPENAPI_VERSION,
     path: str = "/openapi.json",
+    scalar_path: str | None = None,
     redoc_path: str | None = None,
     elements_path: str | None = None,
+    enable_scalar: bool = True,
     enable_redoc: bool = True,
     enable_elements: bool = True,
     include_mode: str = "opt_in",
     include_blueprints: list[Any] | None = None,
     include_prefixes: list[str] | None = None,
+    exclude_paths: list[str] | None = None,
     validate_spec: bool = False,
     strict_validation: bool = False,
 ):
@@ -269,6 +300,7 @@ def attach_openapi(
         "include_mode": include_mode,
         "include_blueprints": include_blueprints or [],
         "include_prefixes": include_prefixes or [],
+        "exclude_paths": exclude_paths or [],
         "validate_spec": validate_spec,
         "strict_validation": strict_validation,
     }
@@ -282,21 +314,19 @@ def attach_openapi(
         config["components"] = components
     if security:
         config["security"] = security
-
-    state = OpenAPIState(config)
-
-    generator = OpenAPIGenerator(app, state)
-
-    @app.get(path)
-    async def openapi_json(req):  # noqa: F811
-        if state._cache is None:
-            state._cache = generator.build_spec()
-        return JSONResponse(state._cache)
+    if webhooks:
+        config["webhooks"] = webhooks
+    if json_schema_dialect:
+        config["jsonSchemaDialect"] = json_schema_dialect
 
     docs_base = path.rsplit("/", 1)[0]
     if docs_base == "":
         docs_base = "/"
 
+    if scalar_path is None:
+        scalar_path = (
+            "/scalar" if path == "/openapi.json" else f"{docs_base.rstrip('/')}/scalar"
+        )
     if redoc_path is None:
         redoc_path = (
             "/redoc" if path == "/openapi.json" else f"{docs_base.rstrip('/')}/redoc"
@@ -308,20 +338,50 @@ def attach_openapi(
             else f"{docs_base.rstrip('/')}/elements"
         )
 
+    own_paths = [path]
+    if enable_scalar:
+        own_paths.append(scalar_path)
+    if enable_redoc:
+        own_paths.append(redoc_path)
+    if enable_elements:
+        own_paths.append(elements_path)
+    config["_own_paths"] = tuple(own_paths)
+
+    state = OpenAPIState(config)
+    generator = OpenAPIGenerator(app, state)
+
+    @app.get(path)
+    async def openapi_json(_req):  # noqa: F811
+        if state._cache is None:
+            state._cache = generator.build_spec()
+        return JSONResponse(state._cache)
+
+    if enable_scalar:
+
+        @app.get(scalar_path)
+        async def scalar_docs(_req):  # noqa: F811
+            return Response(
+                scalar_html(path, title=f"{title} - Scalar"),
+                status=200,
+                content_type="text/html; charset=utf-8",
+            )
+
     if enable_redoc:
 
         @app.get(redoc_path)
-        async def redoc(req):  # noqa: F811
+        async def redoc(_req):  # noqa: F811
             return Response(
-                redoc_html(path), status=200, content_type="text/html; charset=utf-8"
+                redoc_html(path, title=f"{title} - ReDoc"),
+                status=200,
+                content_type="text/html; charset=utf-8",
             )
 
     if enable_elements:
 
         @app.get(elements_path)
-        async def elements(req):  # noqa: F811
+        async def elements(_req):  # noqa: F811
             return Response(
-                stoplight_elements_html(path),
+                stoplight_elements_html(path, title=f"{title} - Elements"),
                 status=200,
                 content_type="text/html; charset=utf-8",
             )
@@ -355,7 +415,7 @@ def attach_openapi_blueprint(
         attach_openapi_blueprint(app, projects_bp)
         # => /projects/openapi.json, /projects/redoc, /projects/elements
     """
-    bp_name = getattr(blueprint, "name", "blueprint")
+    getattr(blueprint, "name", "blueprint")
     bp_prefix = getattr(blueprint, "url_prefix", None) or ""
     if bp_prefix and not bp_prefix.startswith("/"):
         bp_prefix = "/" + bp_prefix

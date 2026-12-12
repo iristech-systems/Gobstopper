@@ -41,7 +41,8 @@ See Also:
 """
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 
 def _ensure_openapi_meta(func: Callable) -> dict:
@@ -58,7 +59,7 @@ def _ensure_openapi_meta(func: Callable) -> dict:
     meta = getattr(func, "__openapi__", None)
     if meta is None:
         meta = {}
-        setattr(func, "__openapi__", meta)
+        func.__openapi__ = meta
     return meta
 
 
@@ -169,7 +170,7 @@ def doc(**fields):
     return decorator
 
 
-def response(status: int | str, description: str | None = None, *, model: Any | None = None, media_types: list[str] | None = None, content: dict | None = None, headers: dict | None = None, links: dict | None = None):
+def response(status: int | str, description: str | None = None, *, model: Any | None = None, item_model: Any | None = None, media_types: list[str] | None = None, content: dict | None = None, headers: dict | None = None, links: dict | None = None):
     """Define an OpenAPI response specification for a specific status code.
 
     This decorator adds response documentation for a particular HTTP status code.
@@ -327,6 +328,9 @@ def response(status: int | str, description: str | None = None, *, model: Any | 
             resp_obj["__model__"] = model
             if media_types is not None:
                 resp_obj["__media_types__"] = media_types
+        elif item_model is not None:
+            resp_obj["__item_model__"] = item_model
+            resp_obj["__media_types__"] = media_types or ["text/event-stream"]
         elif content:
             resp_obj["content"] = content
         if headers:
@@ -861,3 +865,85 @@ def security(*requirements: dict):
         meta["security"] = list(requirements)
         return func
     return decorator
+
+
+# ---------------------------------------------------------------------------
+# OpenAPI 3.1 / 3.2 Security Scheme Builders & RFC 9457 Problem Details
+# ---------------------------------------------------------------------------
+
+PROBLEM_DETAILS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "title": "ProblemDetails",
+    "description": "RFC 9457 / 7807 Problem Details for HTTP APIs.",
+    "properties": {
+        "type": {"type": "string", "format": "uri-reference", "default": "about:blank"},
+        "title": {"type": "string"},
+        "status": {"type": "integer"},
+        "detail": {"type": "string"},
+        "instance": {"type": "string", "format": "uri-reference"},
+        "errors": {
+            "type": "array",
+            "items": {"type": "object"},
+            "description": "Optional field-level validation errors.",
+        },
+    },
+    "required": ["title", "status"],
+}
+
+
+def bearer_auth_scheme(
+    *, bearer_format: str = "JWT", description: str | None = None
+) -> dict[str, Any]:
+    """Build an OpenAPI HTTP Bearer security scheme."""
+    scheme: dict[str, Any] = {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": bearer_format,
+    }
+    if description:
+        scheme["description"] = description
+    return scheme
+
+
+def api_key_scheme(
+    name: str = "X-API-Key",
+    *,
+    in_: str = "header",
+    description: str | None = None,
+) -> dict[str, Any]:
+    """Build an OpenAPI API Key security scheme (header, query, or cookie)."""
+    scheme: dict[str, Any] = {"type": "apiKey", "name": name, "in": in_}
+    if description:
+        scheme["description"] = description
+    return scheme
+
+
+def oauth2_scheme(
+    flows: dict[str, Any],
+    *,
+    oauth2_metadata_url: str | None = None,
+    description: str | None = None,
+    deprecated: bool = False,
+) -> dict[str, Any]:
+    """Build an OpenAPI 3.1/3.2 OAuth2 security scheme (supports ``oauth2MetadataUrl`` & Device Flow)."""
+    scheme: dict[str, Any] = {"type": "oauth2", "flows": flows}
+    if oauth2_metadata_url:
+        scheme["oauth2MetadataUrl"] = oauth2_metadata_url
+    if description:
+        scheme["description"] = description
+    if deprecated:
+        scheme["deprecated"] = True
+    return scheme
+
+
+def oidc_scheme(
+    open_id_connect_url: str, *, description: str | None = None
+) -> dict[str, Any]:
+    """Build an OpenAPI OpenID Connect discovery security scheme."""
+    scheme: dict[str, Any] = {
+        "type": "openIdConnect",
+        "openIdConnectUrl": open_id_connect_url,
+    }
+    if description:
+        scheme["description"] = description
+    return scheme

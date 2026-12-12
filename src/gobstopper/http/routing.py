@@ -32,6 +32,7 @@ def register_converter(name: str, regex: str, converter: Callable[[str], Any]):
 
 # Built-in converters
 register_converter('int', r"-?\d+", lambda s: int(s))
+register_converter('float', r"-?\d+(?:\.\d+)?", float)
 # Strict UUID regex (case-insensitive) with fixed hyphen positions
 register_converter('uuid', r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", lambda s: _uuid.UUID(s))
 register_converter('date', r"\d{4}-\d{2}-\d{2}", lambda s: datetime.strptime(s, "%Y-%m-%d").date())
@@ -55,6 +56,7 @@ class RouteHandler:
         "_compiled_param_specs",
         "_param_coercers",
         "_body_param",
+        "_typed_params",
         "regex",
         "middleware",
         "blueprint_chain",
@@ -75,7 +77,7 @@ class RouteHandler:
         try:
             self.signature = inspect.signature(handler)
             try:
-                resolved_hints = get_type_hints(handler)
+                resolved_hints = get_type_hints(handler, include_extras=True)
             except Exception:
                 resolved_hints = {}
             self._param_annotations: dict[str, Any] = {}
@@ -96,28 +98,46 @@ class RouteHandler:
         self._compiled_chain: Callable | None = None  # pre-compiled middleware+handler pipeline
         self._compile_pattern()
 
-        # Pre-compute path parameter coercers (only for params without explicit converter or string coercion)
-        coercers: list[tuple[str, Callable[[str], Any]]] = []
-        path_param_set = set(self.path_params)
-        for name, ann in self._param_annotations.items():
-            if name == "request" or name not in path_param_set:
-                continue
-            if ann is int:
-                coercers.append((name, int))
-            elif ann is _uuid.UUID or (hasattr(ann, "__name__") and ann.__name__ == "UUID"):
-                coercers.append((name, _uuid.UUID))
-            elif hasattr(ann, "__name__") and ann.__name__ == "date":
-                coercers.append((name, lambda s: datetime.strptime(s, "%Y-%m-%d").date()))
-        self._param_coercers: tuple[tuple[str, Callable[[str], Any]], ...] = tuple(coercers)
+        # Pre-compute path parameter coercers, typed Param descriptors, and body param
+        from ..core.schemas import extract_param_descriptor
 
-        # Pre-resolve optional msgspec.Struct body parameter once at registration
-        self._body_param: tuple[str, type[msgspec.Struct]] | None = None
+        coercers: list[tuple[str, Callable[[str], Any]]] = []
+        typed_params: list[tuple[str, Any, Any, bool, Any]] = []
+        path_param_set = set(self.path_params)
+        sig_params = self.signature.parameters if self.signature is not None else {}
+
+        self._body_param: tuple[str, Any] | None = None
         for name, ann in self._param_annotations.items():
-            if name == "request" or name in path_param_set:
+            if name == "request":
                 continue
-            if inspect.isclass(ann) and issubclass(ann, msgspec.Struct):
-                self._body_param = (name, ann)
-                break
+            base_ann, descriptor, _extra_meta = extract_param_descriptor(ann)
+            sig_p = sig_params.get(name)
+            has_default = sig_p is not None and sig_p.default is not inspect._empty
+            default_val = sig_p.default if has_default else None
+
+            if descriptor is not None:
+                if descriptor.in_ == "body":
+                    self._body_param = (name, base_ann)
+                    continue
+                typed_params.append((name, descriptor, base_ann, has_default, default_val))
+
+            if name in path_param_set:
+                if base_ann is int:
+                    coercers.append((name, int))
+                elif base_ann is float:
+                    coercers.append((name, float))
+                elif base_ann is _uuid.UUID or (hasattr(base_ann, "__name__") and base_ann.__name__ == "UUID"):
+                    coercers.append((name, _uuid.UUID))
+                elif hasattr(base_ann, "__name__") and base_ann.__name__ == "date":
+                    coercers.append((name, lambda s: datetime.strptime(s, "%Y-%m-%d").date()))
+                continue
+
+            if descriptor is None and self._body_param is None:
+                if inspect.isclass(base_ann) and issubclass(base_ann, msgspec.Struct):
+                    self._body_param = (name, base_ann)
+
+        self._param_coercers: tuple[tuple[str, Callable[[str], Any]], ...] = tuple(coercers)
+        self._typed_params: tuple[tuple[str, Any, Any, bool, Any], ...] = tuple(typed_params)
     
     def use(self, middleware: Callable, priority: int = 0):
         """Attach a middleware to this route. Higher priority runs earlier (outer)."""

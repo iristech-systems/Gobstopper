@@ -1,140 +1,77 @@
-"""HTML generators for interactive OpenAPI documentation UIs.
-
-This module provides functions to generate standalone HTML pages for interactive
-API documentation using popular OpenAPI visualization tools.
+"""HTML generators for interactive OpenAPI 3.1 / 3.2 documentation UIs.
 
 Supported UIs:
-    - ReDoc: Clean, three-panel documentation layout
-    - Stoplight Elements: Modern, feature-rich API explorer
+- **Scalar** (``scalar_html``): Modern OpenAPI 3.1/3.2 explorer with interactive client & dark mode
+- **ReDoc** (``redoc_html``): Three-panel reference documentation layout
+- **Stoplight Elements** (``stoplight_elements_html``): Interactive API explorer
 
-The generated HTML includes CDN-hosted JavaScript and CSS, requiring no
-local dependencies. The HTML pages fetch the OpenAPI spec from the provided
-URL and render it interactively.
-
-Functions:
-    redoc_html: Generate ReDoc documentation page
-    stoplight_elements_html: Generate Stoplight Elements documentation page
-
-Note:
-    Swagger UI is intentionally NOT provided as per project requirements.
-
-See Also:
-    - ReDoc: https://redocly.github.io/redoc/
-    - Stoplight Elements: https://stoplight.io/open-source/elements
+All user-provided URLs and titles are HTML-escaped to prevent attribute injection.
 """
+
 from __future__ import annotations
 
+import html
 
-def redoc_html(spec_url: str) -> str:
-    """Generate a standalone HTML page with ReDoc interactive documentation.
 
-    ReDoc provides a clean, responsive three-panel layout with navigation,
-    content, and examples. It's particularly well-suited for large APIs with
-    extensive documentation.
-
-    Features:
-        - Three-panel responsive layout
-        - Search functionality
-        - Deep linking to operations
-        - Markdown rendering in descriptions
-        - Code samples for multiple languages
-        - No backend required (static HTML)
-
-    Args:
-        spec_url: URL where the OpenAPI JSON specification can be fetched.
-            Typically "/openapi.json" for same-origin specs.
-
-    Returns:
-        Complete HTML document string with embedded ReDoc viewer.
-
-    Example:
-        >>> html = redoc_html("/openapi.json")
-        >>> # Returns HTML that will fetch and render /openapi.json
-
-    Note:
-        ReDoc is loaded from CDN (cdn.redoc.ly). Requires internet connection
-        for the JavaScript bundle unless self-hosted.
-
-    See Also:
-        - ReDoc documentation: https://redocly.github.io/redoc/
-        - ReDoc GitHub: https://github.com/Redocly/redoc
-    """
-    return f"""
-<!doctype html>
-<html>
+def scalar_html(spec_url: str, title: str = "API Docs - Scalar") -> str:
+    """Generate a standalone HTML page with Scalar interactive OpenAPI 3.1/3.2 documentation."""
+    safe_url = html.escape(spec_url, quote=True)
+    safe_title = html.escape(title, quote=True)
+    return f"""<!doctype html>
+<html lang="en">
   <head>
-    <meta charset=\"utf-8\" />
-    <title>API Docs - ReDoc</title>
-    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+    <meta charset="utf-8" />
+    <title>{safe_title}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
   </head>
   <body>
-    <redoc spec-url=\"{spec_url}\"></redoc>
-        <script src=\"https://cdn.redoc.ly/redoc/latest/bundles/redoc.standalone.js\" crossorigin></script>
-
+    <script
+      id="api-reference"
+      data-url="{safe_url}"
+      data-configuration='{{"theme":"purple"}}'
+    ></script>
+    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.120/dist/browser/standalone.min.js" crossorigin="anonymous"></script>
   </body>
 </html>
 """
 
 
-def stoplight_elements_html(spec_url: str) -> str:
-    """Generate a standalone HTML page with Stoplight Elements documentation.
-
-    Stoplight Elements provides a modern, feature-rich API explorer with
-    interactive request testing and comprehensive schema visualization.
-
-    Features:
-        - Interactive "Try It" functionality
-        - Request/response examples
-        - Schema visualization
-        - Authentication configuration
-        - Dark/light theme support
-        - No backend required (static HTML)
-
-    Args:
-        spec_url: URL where the OpenAPI JSON specification can be fetched.
-            Typically "/openapi.json" for same-origin specs.
-
-    Returns:
-        Complete HTML document string with embedded Stoplight Elements viewer.
-
-    Example:
-        >>> html = stoplight_elements_html("/openapi.json")
-        >>> # Returns HTML that will fetch and render /openapi.json with Elements
-
-    Note:
-        - Uses Stoplight Elements from unpkg.com CDN
-        - Requires internet connection unless self-hosted
-        - Elements supports OpenAPI 2.0, 3.0, and 3.1
-        - Router is set to "hash" mode for client-side navigation
-
-    See Also:
-        - Stoplight Elements: https://stoplight.io/open-source/elements
-        - Elements docs: https://meta.stoplight.io/docs/elements
-    """
-    # Stoplight Elements embed
-    return f"""
-<!doctype html>
-<html>
+def redoc_html(spec_url: str, title: str = "API Docs - ReDoc") -> str:
+    """Generate a standalone HTML page with ReDoc interactive documentation."""
+    safe_url = html.escape(spec_url, quote=True)
+    safe_title = html.escape(title, quote=True)
+    return f"""<!doctype html>
+<html lang="en">
   <head>
-    <meta charset=\"utf-8\" />
-    <title>API Docs - Stoplight Elements</title>
-    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
-    <script src=\"https://unpkg.com/@stoplight/elements/web-components.min.js\"></script>
-<link rel="stylesheet" href=\"https://unpkg.com/@stoplight/elements/styles.min.css\">
+    <meta charset="utf-8" />
+    <title>{safe_title}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
   </head>
   <body>
-<elements-api
-  apiDescriptionUrl=\"{spec_url}\"
-  router="hash"
-/>
+    <redoc spec-url="{safe_url}"></redoc>
+    <script src="https://cdn.redoc.ly/redoc/v2.2.0/bundles/redoc.standalone.js" crossorigin="anonymous"></script>
   </body>
 </html>
 """
 
 
-# Backward compatibility alias
-scalar_html = stoplight_elements_html
-
-
-# Backward compatibility alias
-scalar_html = stoplight_elements_html
+def stoplight_elements_html(
+    spec_url: str, title: str = "API Docs - Stoplight Elements"
+) -> str:
+    """Generate a standalone HTML page with Stoplight Elements documentation."""
+    safe_url = html.escape(spec_url, quote=True)
+    safe_title = html.escape(title, quote=True)
+    return f"""<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>{safe_title}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <script src="https://unpkg.com/@stoplight/elements@8.4.2/web-components.min.js" crossorigin="anonymous"></script>
+    <link rel="stylesheet" href="https://unpkg.com/@stoplight/elements@8.4.2/styles.min.css" crossorigin="anonymous" />
+  </head>
+  <body>
+    <elements-api apiDescriptionUrl="{safe_url}" router="hash"></elements-api>
+  </body>
+</html>
+"""

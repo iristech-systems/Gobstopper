@@ -52,6 +52,7 @@ from .http.notifications import (
 )
 from .http.file_storage import FileStorage, secure_filename
 from .http.errors import HTTPException, UnsupportedMediaType, BodyValidationError
+from .http.params import Param, Query, Header, Cookie, Path, Body
 from .http.routing import RouteHandler, use, register_converter
 from .http.negotiation import negotiate, negotiate_response
 from .http.sse import format_sse, SSEStream
@@ -228,6 +229,13 @@ __all__ = [
     "HTTPException",
     "UnsupportedMediaType",
     "BodyValidationError",
+    # Typed HTTP Parameter Primitives
+    "Param",
+    "Query",
+    "Header",
+    "Cookie",
+    "Path",
+    "Body",
     # RFC 7807 Problem Details
     "problem",
     # Routing

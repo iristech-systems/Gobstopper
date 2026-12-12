@@ -1788,6 +1788,111 @@ class Gobstopper(MiddlewareMixin, RouterMixin):
             )
             protocol.response_str(500, [], body)
 
+    @staticmethod
+    def _coerce_scalar(raw: str, target_type: Any) -> Any:
+        import datetime as _dt
+        import enum as _enum
+        import types as _types
+        import typing as _typing
+        import uuid as _uuid
+
+        origin = _typing.get_origin(target_type)
+        if origin in (_typing.Union, _types.UnionType):
+            non_null = [a for a in _typing.get_args(target_type) if a is not type(None)]
+            if len(non_null) == 1:
+                target_type = non_null[0]
+                origin = _typing.get_origin(target_type)
+
+        if target_type is str or target_type is Any:
+            return raw
+        if target_type is bool:
+            low = raw.strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                return True
+            if low in ("0", "false", "no", "off"):
+                return False
+            raise ValueError(f"invalid boolean value {raw!r}")
+        if target_type is int:
+            return int(raw)
+        if target_type is float:
+            return float(raw)
+        if target_type is _uuid.UUID:
+            return _uuid.UUID(raw)
+        if target_type is _dt.date:
+            return _dt.date.fromisoformat(raw)
+        if target_type is _dt.datetime:
+            return _dt.datetime.fromisoformat(raw)
+        if isinstance(target_type, type) and issubclass(target_type, _enum.Enum):
+            return target_type(raw)
+        return raw
+
+    def _resolve_typed_params(
+        self,
+        req: Request,
+        typed_params: tuple[tuple[str, Any, Any, bool, Any], ...],
+        kwargs: dict[str, Any],
+    ) -> None:
+        import typing as _typing
+
+        errors: list[dict[str, Any]] = []
+        for param_name, desc, base_type, has_default, default_val in typed_params:
+            loc = desc.in_
+            wire_name = desc.alias or param_name
+            if loc == "path":
+                val = kwargs.get(param_name)
+                try:
+                    desc.validate_value(val, param_name)
+                except ValueError as exc:
+                    errors.append({"loc": ["path", wire_name], "msg": str(exc)})
+                continue
+
+            raw_values: list[str] | None = None
+            raw_single: str | None = None
+            if loc == "query":
+                raw_values = req.args.get(wire_name)
+                raw_single = raw_values[0] if raw_values else None
+            elif loc == "header":
+                raw_single = req.headers.get(wire_name.lower())
+            elif loc == "cookie":
+                raw_single = req.cookies.get(wire_name)
+
+            if raw_single is None:
+                is_req = desc.required if desc.required is not None else not has_default
+                if is_req:
+                    errors.append(
+                        {
+                            "loc": [loc, wire_name],
+                            "msg": f"Missing required {loc} parameter '{wire_name}'",
+                        }
+                    )
+                elif has_default:
+                    kwargs[param_name] = default_val
+                else:
+                    kwargs[param_name] = None
+                continue
+
+            origin = _typing.get_origin(base_type)
+            try:
+                if origin in (list, set, tuple) and loc == "query" and raw_values is not None:
+                    elem_t = (_typing.get_args(base_type) or (str,))[0]
+                    coerced_list = [self._coerce_scalar(v, elem_t) for v in raw_values]
+                    coerced: Any = (
+                        set(coerced_list)
+                        if origin is set
+                        else tuple(coerced_list)
+                        if origin is tuple
+                        else coerced_list
+                    )
+                else:
+                    coerced = self._coerce_scalar(raw_single, base_type)
+                desc.validate_value(coerced, wire_name)
+                kwargs[param_name] = coerced
+            except Exception as exc:
+                errors.append({"loc": [loc, wire_name], "msg": str(exc)})
+
+        if errors:
+            raise BodyValidationError("Parameter validation failed", errors=errors)
+
     def _compile_route_chain(self, route: RouteHandler) -> Callable:
         """Compile middleware + hook + handler dispatch ONCE per route."""
         stack = route._cached_middleware_stack
@@ -1798,6 +1903,7 @@ class Gobstopper(MiddlewareMixin, RouterMixin):
         is_async = route.is_async
         coercers = route._param_coercers
         body_param = route._body_param
+        typed_params = route._typed_params
         has_before = bool(self.before_request_handlers)
         has_after = bool(self.after_request_handlers)
         before_handlers = tuple(
@@ -1807,9 +1913,9 @@ class Gobstopper(MiddlewareMixin, RouterMixin):
             (h, asyncio.iscoroutinefunction(h)) for h in self.after_request_handlers
         )
 
-        # Ultra-fast direct path: no middleware, no hooks
+        # Ultra-fast direct path: no middleware, no hooks, no typed params
         if not stack and not has_before and not has_after:
-            if is_async and not coercers and body_param is None:
+            if is_async and not coercers and body_param is None and not typed_params:
                 has_path_params = bool(route.path_params)
 
                 async def _fast_direct(req: Request, proto: HTTPProtocol) -> None:
@@ -1891,6 +1997,18 @@ class Gobstopper(MiddlewareMixin, RouterMixin):
                                     )
                                     break
 
+                    if error_response is None and typed_params:
+                        try:
+                            self._resolve_typed_params(req, typed_params, kwargs)
+                        except Exception as exc:
+                            mapped = self._handle_route_exception(req, exc)
+                            if mapped is None:
+                                await self._handle_unhandled_http_error(req.scope, req, proto, exc)
+                                return
+                            error_response = (
+                                await mapped if inspect.isawaitable(mapped) else mapped
+                            )
+
                     if error_response is None and body_param is not None:
                         bname, bmodel = body_param
                         if bname not in kwargs:
@@ -1960,7 +2078,7 @@ class Gobstopper(MiddlewareMixin, RouterMixin):
                         return result
 
             error_response: Response | None = None
-            if has_path_params or body_param is not None:
+            if has_path_params or body_param is not None or typed_params:
                 kwargs = dict(req.view_args) if req.view_args else {}
                 if coercers and kwargs:
                     for name, coerce_fn in coercers:
@@ -1973,6 +2091,17 @@ class Gobstopper(MiddlewareMixin, RouterMixin):
                                     f"Invalid value for path parameter '{name}'", 400
                                 )
                                 break
+
+                if error_response is None and typed_params:
+                    try:
+                        self._resolve_typed_params(req, typed_params, kwargs)
+                    except Exception as exc:
+                        mapped = self._handle_route_exception(req, exc)
+                        if mapped is None:
+                            raise
+                        error_response = (
+                            await mapped if inspect.isawaitable(mapped) else mapped
+                        )
 
                 if error_response is None and body_param is not None:
                     bname, bmodel = body_param

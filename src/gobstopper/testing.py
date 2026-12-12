@@ -155,6 +155,9 @@ class TestClient:
         query: str = "",
         body: bytes = b"",
     ) -> TestResponse:
+        if "?" in path:
+            path, _, path_qs = path.partition("?")
+            query = f"{path_qs}&{query}" if query else path_qs
         scope = SimpleNamespace(
             proto="http",
             method=method.upper(),

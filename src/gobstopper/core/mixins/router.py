@@ -240,6 +240,10 @@ class RouterMixin:
     def options(self, path: str, name: str = None, **kwargs):
         return self.route(path, ['OPTIONS'], name, **kwargs)
 
+    def query(self, path: str, name: str = None, **kwargs):
+        """Decorator for HTTP QUERY method (OpenAPI 3.2 safe/idempotent body query)."""
+        return self.route(path, ['QUERY'], name, **kwargs)
+
     def websocket(self, path: str):
         """Decorator for registering WebSocket routes."""
         def decorator(func: Handler) -> Handler:
