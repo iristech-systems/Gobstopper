@@ -64,10 +64,11 @@ class TemplateEngine:
             pass
     
     def _add_default_filters(self):
-        """Add default template filters"""
-        def tojson_filter(obj):
-            return json.dumps(obj)
-        
+        """Add default template filters.
+
+        Preserves Jinja2's built-in ``tojson`` filter (which safely escapes
+        ``<``, ``>``, ``&``, and ``'`` to prevent XSS inside ``<script>`` tags).
+        """
         def currency_filter(amount):
             return f"${amount:,.2f}"
         
@@ -82,7 +83,6 @@ class TemplateEngine:
             else:
                 return f"{int(diff // 86400)}d ago"
 
-        self.env.filters['tojson'] = tojson_filter
         self.env.filters['currency'] = currency_filter
         self.env.filters['relative_time'] = relative_time_filter
     def _add_default_globals(self):

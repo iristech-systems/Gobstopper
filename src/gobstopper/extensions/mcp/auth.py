@@ -6,7 +6,7 @@ securing MCP endpoints and component-level auth.
 """
 
 from typing import Any, Callable, Dict, Optional, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import secrets
@@ -18,7 +18,7 @@ class AuthContext:
 
     user_id: Optional[str] = None
     session_id: Optional[str] = None
-    roles: Set[str] = set()
+    roles: Set[str] = field(default_factory=set)
     authenticated: bool = False
 
 

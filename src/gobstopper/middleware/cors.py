@@ -84,34 +84,32 @@ class CORSMiddleware:
                  allow_credentials: bool = False,
                  max_age: int = 3600):
         
-        self.origins = origins or ["*"]
+        self.origins = list(origins) if origins is not None else ["*"]
+        if allow_credentials and "*" in self.origins:
+            raise ValueError(
+                "CORSMiddleware cannot use wildcard origin '*' with allow_credentials=True. "
+                "Specify explicit allowed origins instead."
+            )
+        self._origin_set = set(self.origins)
+        self._allow_all = "*" in self._origin_set
         self.methods = methods or ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
         self.headers = headers or ["Content-Type", "Authorization"]
         self.allow_credentials = allow_credentials
         self.max_age = max_age
+        self._methods_header = ", ".join(self.methods)
+        self._headers_header = ", ".join(self.headers)
+        self._max_age_header = str(self.max_age)
     
     async def __call__(self, request: Request, call_next: Callable[[Request], Awaitable[Any]]) -> Response:
-        """Process request and add CORS headers.
-
-        This method handles both preflight OPTIONS requests and regular requests,
-        adding appropriate CORS headers based on the middleware configuration.
-
-        Args:
-            request: The incoming HTTP request.
-            call_next: The next middleware or handler in the chain.
-
-        Returns:
-            Response with CORS headers added if the origin is allowed.
-
-        Note:
-            - Preflight requests receive a 204 No Content response
-            - Regular requests are passed through with CORS headers added
-            - Origins are validated before headers are added
-        """
+        """Process request and add CORS headers."""
         origin = request.headers.get('origin', '')
         
-        # Handle preflight OPTIONS request
-        if request.method == 'OPTIONS':
+        # Handle CORS preflight OPTIONS requests only (Origin + Access-Control-Request-Method)
+        if (
+            request.method == 'OPTIONS'
+            and origin
+            and request.headers.get('access-control-request-method')
+        ):
             return self._handle_preflight(origin)
         
         # Process normal request
@@ -124,85 +122,45 @@ class CORSMiddleware:
         return response
     
     def _handle_preflight(self, origin: str) -> Response:
-        """Handle CORS preflight OPTIONS request.
-
-        Preflight requests are sent by browsers before certain cross-origin requests
-        to determine if the actual request is safe to send.
-
-        Args:
-            origin: The origin header from the request.
-
-        Returns:
-            A 204 No Content response with CORS preflight headers including
-            allowed methods, headers, and max-age for caching.
-
-        Note:
-            - Browsers send preflight for requests with custom headers or non-simple methods
-            - The response includes Access-Control-Allow-Methods and Allow-Headers
-            - Max-Age header tells browsers how long to cache this preflight response
-        """
+        """Handle CORS preflight OPTIONS request."""
+        if not self._is_origin_allowed(origin):
+            return Response("", status=403)
         response = Response("", status=204)
         self._add_cors_headers(response, origin)
         
         # Add preflight-specific headers
-        response.headers['access-control-allow-methods'] = ', '.join(self.methods)
-        response.headers['access-control-allow-headers'] = ', '.join(self.headers)
-        response.headers['access-control-max-age'] = str(self.max_age)
+        response.headers['access-control-allow-methods'] = self._methods_header
+        response.headers['access-control-allow-headers'] = self._headers_header
+        response.headers['access-control-max-age'] = self._max_age_header
         
         return response
     
     def _add_cors_headers(self, response: Response, origin: str):
-        """Add CORS headers to response.
+        """Add CORS headers to response."""
+        if not self._is_origin_allowed(origin):
+            return
 
-        Adds Access-Control-Allow-Origin and related headers to the response
-        based on the middleware configuration and request origin.
-
-        Args:
-            response: The response object to modify.
-            origin: The origin header from the request.
-
-        Note:
-            - Wildcard '*' is only used when credentials are disabled
-            - When using specific origins, the Vary: Origin header is added
-            - Credentials header is only added when allow_credentials=True
-            - Origins are validated before headers are added
-        """
-        if self._is_origin_allowed(origin):
-            if '*' in self.origins and not self.allow_credentials:
-                response.headers['access-control-allow-origin'] = '*'
+        hdrs = response.headers
+        if self._allow_all:
+            hdrs['access-control-allow-origin'] = '*'
+        else:
+            hdrs['access-control-allow-origin'] = origin
+            if self.allow_credentials:
+                hdrs['access-control-allow-credentials'] = 'true'
+            # Fast path for adding Vary: Origin without generator scan
+            if 'vary' not in hdrs and 'Vary' not in hdrs:
+                hdrs['vary'] = 'Origin'
             else:
-                response.headers['access-control-allow-origin'] = origin
-        
-        if self.allow_credentials:
-            response.headers['access-control-allow-credentials'] = 'true'
-        
-        # Always add Vary header for Origin when not using wildcard
-        if '*' not in self.origins:
-            vary = response.headers.get('vary', '')
-            if vary:
-                response.headers['vary'] = f"{vary}, Origin"
-            else:
-                response.headers['vary'] = "Origin"
+                vary_key = 'vary' if 'vary' in hdrs else 'Vary'
+                vary = hdrs[vary_key]
+                if not vary:
+                    hdrs[vary_key] = 'Origin'
+                elif 'origin' not in vary.lower():
+                    hdrs[vary_key] = f"{vary}, Origin"
     
     def _is_origin_allowed(self, origin: str) -> bool:
-        """Check if origin is allowed.
-
-        Validates whether a given origin is permitted to make cross-origin requests
-        based on the configured allowed origins.
-
-        Args:
-            origin: The origin string from the request header (e.g., 'https://example.com').
-
-        Returns:
-            True if the origin is allowed (either wildcard or explicitly listed),
-            False otherwise.
-
-        Note:
-            - Empty origins are rejected for security
-            - Wildcard '*' matches all origins
-            - Otherwise, origin must exactly match an entry in the allowed list
-        """
-        if not origin:
+        """Check if origin is allowed."""
+        if not origin or "\r" in origin or "\n" in origin:
             return False
         
-        return '*' in self.origins or origin in self.origins
+        return self._allow_all or origin in self._origin_set

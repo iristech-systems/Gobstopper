@@ -1,12 +1,16 @@
-import json
+import html as _html
 import asyncio
 import functools
 import re
+from urllib.parse import urlsplit
 from enum import Enum
 from typing import AsyncGenerator, Callable, Any, Dict, Iterable, TypeAlias
+import msgspec
 from ..http.response import StreamResponse, Response
 from ..html._types import HasHtml, Renderable
 from ..html._fragments import raw_html
+
+_DS_JSON_ENC = msgspec.json.Encoder()
 
 FragmentLike: TypeAlias = str | HasHtml | Renderable
 
@@ -150,7 +154,8 @@ class Datastar:
         """
         src = pro_src if pro_src else Datastar._CDN_URL
         Datastar._validate_sse_value("Datastar script src", src)
-        return f'<script type="module" src="{src}"></script>'
+        safe_src = _html.escape(src, quote=True)
+        return f'<script type="module" src="{safe_src}"></script>'
 
     @staticmethod
     def stream(generator: AsyncGenerator[str, None]) -> StreamResponse:
@@ -289,7 +294,7 @@ class Datastar:
             >>> # Only set if not already defined
             >>> Datastar.patch_signals({"userId": 123}, only_if_missing=True)
         """
-        signals_str = json.dumps(signals, separators=(",", ":"))
+        signals_str = _DS_JSON_ENC.encode(signals).decode("utf-8")
         data_lines: list[str] = []
         if only_if_missing:
             data_lines.append("onlyIfMissing true")
@@ -308,8 +313,25 @@ class Datastar:
 
     @staticmethod
     def redirect(url: str) -> str:
-        """Emit a lightweight redirect via script patch."""
-        script = f"<script>window.location.href={json.dumps(url)};</script>"
+        """Emit a safe lightweight redirect via script patch.
+
+        Blocks dangerous schemes (javascript:, data:, vbscript:) and escapes
+        HTML-sensitive characters inside the serialized URL to prevent
+        ``</script>`` breakout XSS.
+        """
+        Datastar._validate_sse_value("Datastar redirect URL", url)
+        parsed = urlsplit(url.strip())
+        if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError(f"Unsupported redirect URL scheme: {parsed.scheme!r}")
+        encoded_url = (
+            _DS_JSON_ENC.encode(url).decode("utf-8")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+        script = f"<script>window.location.href={encoded_url};</script>"
         return Datastar.merge_fragments(
             script, selector="body", merge_mode=MergeMode.APPEND
         )

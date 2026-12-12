@@ -26,9 +26,10 @@ class MiddlewareMixin:
         self.middleware.append((middleware, priority))
         # Sort middleware by priority, descending
         self.middleware.sort(key=lambda item: item[1], reverse=True)
-        # Clear cache on all routes since global stack changed
+        # Clear caches on all routes since global stack changed
         for route in getattr(self, '_all_routes', []):
             route._cached_middleware_stack = None
+            route._compiled_chain = None
 
     def _precompute_middleware_chain(self, route: RouteHandler):
         """Pre-compute and cache the complete middleware chain for a route.

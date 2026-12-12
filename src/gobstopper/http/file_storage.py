@@ -4,9 +4,18 @@ Flask/Quart-style FileStorage class for handling uploaded files from
 multipart/form-data requests.
 """
 
+import asyncio
 import os
+import re
 from pathlib import Path
 from typing import BinaryIO, Optional
+
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"|?*\x00-\x1f\x7f]')
 
 
 class FileStorage:
@@ -180,6 +189,10 @@ class FileStorage:
         # Reset position for potential re-reads
         self.stream.seek(0)
 
+    async def save_async(self, dst: str | Path, buffer_size: int = 16384) -> None:
+        """Save uploaded file asynchronously without blocking the event loop."""
+        await asyncio.to_thread(self.save, dst, buffer_size)
+
     def read(self, size: int = -1) -> bytes:
         """Read file contents as bytes.
 
@@ -337,22 +350,27 @@ def secure_filename(filename: str) -> str:
         Replaces spaces with underscores.
         Removes leading/trailing dots and whitespace.
     """
-    import re
-
-    # Remove path separators
+    # Remove path separators and null/control characters
     filename = filename.replace('/', '_').replace('\\', '_')
-
-    # Remove dangerous characters
-    filename = re.sub(r'[<>:"|?*]', '', filename)
+    filename = _UNSAFE_FILENAME_RE.sub('', filename)
 
     # Replace spaces with underscores
     filename = filename.replace(' ', '_')
 
-    # Remove leading/trailing dots and whitespace
-    filename = filename.strip('. ')
+    # Remove parent directory references and leading/trailing dots/spaces
+    while '..' in filename:
+        filename = filename.replace('..', '')
+    filename = filename.strip('. _')
 
-    # Remove parent directory references
-    filename = filename.replace('..', '')
+    # Guard against Windows reserved device names
+    stem = filename.split('.', 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        filename = f"_{filename}"
+
+    # Truncate overly long filenames while preserving extension
+    if len(filename) > 255:
+        root, ext = os.path.splitext(filename)
+        filename = root[: max(1, 255 - len(ext))] + ext
 
     # If empty after sanitization, use a default
     if not filename:

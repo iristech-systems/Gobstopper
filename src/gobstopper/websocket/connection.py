@@ -254,19 +254,11 @@ class WebSocket:
             if hasattr(self.protocol, 'close'):
                 await self.protocol.close(1009)
             return
-        # Chunked send with optional drain()
-        chunk = self.send_chunk_bytes
-        if len(b) <= chunk:
-            await self.transport.send_str(data)
-            if hasattr(self.transport, 'drain'):
-                await self.transport.drain()
-            return
-        # Send in chunks to provide backpressure
-        for i in range(0, len(b), chunk):
-            piece = b[i:i+chunk]
-            await self.transport.send_bytes(piece)
-            if hasattr(self.transport, 'drain'):
-                await self.transport.drain()
+        # Always send text messages as a single WebSocket text frame
+        # (fragmenting UTF-8 via send_bytes corrupts opcode and multi-byte chars)
+        await self.transport.send_str(data)
+        if hasattr(self.transport, 'drain'):
+            await self.transport.drain()
     
     async def send_bytes(self, data: bytes):
         """Send binary message to WebSocket client with automatic chunking.

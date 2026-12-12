@@ -29,8 +29,12 @@ def format_sse(event: str | None = None, data: str = "", id: str | None = None, 
     """
     lines: list[str] = []
     if event:
+        if "\r" in event or "\n" in event:
+            raise ValueError("SSE event name cannot contain CR or LF characters")
         lines.append(f"event: {event}")
     if id:
+        if "\r" in id or "\n" in id:
+            raise ValueError("SSE event id cannot contain CR or LF characters")
         lines.append(f"id: {id}")
     if retry is not None:
         lines.append(f"retry: {int(retry)}")
@@ -65,8 +69,8 @@ class SSEStream(StreamResponse):
 
         super().__init__(
             _gen,
+            content_type="text/event-stream; charset=utf-8",
             headers={
-                "content-type": "text/event-stream; charset=utf-8",
                 "cache-control": "no-cache",
                 "connection": "keep-alive",
             },

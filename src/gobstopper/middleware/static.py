@@ -10,9 +10,10 @@ import mimetypes
 import os
 from pathlib import Path
 from typing import Callable, Awaitable, Any
+from urllib.parse import unquote
 
 from ..http.request import Request
-from ..http.response import Response
+from ..http.response import FileResponse, Response
 
 
 class StaticFileMiddleware:
@@ -84,67 +85,44 @@ class StaticFileMiddleware:
 
     def __init__(self, static_dir: str = "static", url_prefix: str = "/static"):
         self.static_dir = Path(static_dir)
+        self._resolved_static_dir = self.static_dir.resolve()
         self.url_prefix = url_prefix.rstrip('/')
     
+    def _matches_prefix(self, path: str) -> bool:
+        if not self.url_prefix:
+            return True
+        return path == self.url_prefix or path.startswith(self.url_prefix + "/")
+
     async def __call__(self, request: Request, call_next: Callable[[Request], Awaitable[Any]]) -> Response:
-        """Process request and serve static files if needed.
-
-        Checks if the request path matches the static URL prefix. If so, serves
-        the corresponding file; otherwise, passes the request to the next handler.
-
-        Args:
-            request: The incoming HTTP request.
-            call_next: The next middleware or handler in the chain.
-
-        Returns:
-            Response containing the file contents if path matches static prefix,
-            otherwise the result from call_next().
-
-        Note:
-            - Only processes requests matching the configured url_prefix
-            - Other requests are passed through unchanged
-        """
-        if request.path.startswith(self.url_prefix):
+        """Process request and serve static files if needed."""
+        if self._matches_prefix(request.path):
             return await self._serve_static_file(request)
         
         return await call_next(request)
     
     async def _serve_static_file(self, request: Request) -> Response:
-        """Serve a static file with security checks.
-
-        Validates the requested path, checks if the file exists, and serves it
-        with appropriate headers. Includes multiple security checks to prevent
-        directory traversal attacks.
-
-        Args:
-            request: The incoming HTTP request.
-
-        Returns:
-            Response with file contents and appropriate headers, or error response:
-            - 403 Forbidden: Path contains '..' or escapes static directory
-            - 404 Not Found: File doesn't exist or is not a regular file
-            - 400 Bad Request: Invalid path or OS error
-            - 500 Internal Server Error: IO error reading file
-
-        Note:
-            - Resolves paths to absolute form for security validation
-            - Verifies file is within the static directory
-            - Adds Cache-Control, Content-Type, and Content-Length headers
-            - MIME type detection handles common web file types
-        """
-        # Remove URL prefix to get relative path
-        relative_path = request.path[len(self.url_prefix):].lstrip('/')
+        """Serve a static file with strict path traversal protection."""
+        # Remove URL prefix to get relative path and decode percent-encoding
+        raw_relative = request.path[len(self.url_prefix):]
+        relative_path = unquote(raw_relative).lstrip('/')
         
-        # Security: prevent directory traversal
-        if '..' in relative_path or relative_path.startswith('/'):
+        # Security: reject null bytes, backslashes, and directory traversal segments
+        if (
+            not relative_path
+            or "\x00" in relative_path
+            or "\\" in relative_path
+            or relative_path.startswith("/")
+            or any(part == ".." for part in relative_path.split("/"))
+        ):
             return Response("Forbidden", status=403)
         
-        file_path = self.static_dir / relative_path
+        base_dir = self.static_dir.resolve()
+        file_path = base_dir / relative_path
         
-        # Check if file exists and is within static directory
+        # Check if file exists and strictly resides inside base_dir (blocks symlink & sibling dir escape)
         try:
             file_path = file_path.resolve()
-            if not str(file_path).startswith(str(self.static_dir.resolve())):
+            if not file_path.is_relative_to(base_dir):
                 return Response("Forbidden", status=403)
             
             if not file_path.exists() or not file_path.is_file():
@@ -157,18 +135,9 @@ class StaticFileMiddleware:
         if not content_type:
             content_type = 'application/octet-stream'
         
-        # Read and serve file
-        try:
-            with open(file_path, 'rb') as f:
-                content = f.read()
-            
-            headers = {
-                'content-type': content_type,
-                'content-length': str(len(content)),
-                'cache-control': 'public, max-age=3600'  # Cache for 1 hour
-            }
-            
-            return Response(content, headers=headers)
-            
-        except IOError:
-            return Response("Internal Server Error", status=500)
+        # Serve zero-copy via RSGI FileResponse (inline, not forced attachment)
+        headers = {
+            'content-type': content_type,
+            'cache-control': 'public, max-age=3600',
+        }
+        return FileResponse(file_path, headers=headers, as_attachment=False)

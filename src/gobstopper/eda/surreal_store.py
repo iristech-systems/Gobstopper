@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import msgspec
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+_EDA_JSON_ENC = msgspec.json.Encoder(enc_hook=str)
+_EDA_JSON_DEC = msgspec.json.Decoder()
 
 from surrealdb import RecordID
 from surrealengine import Document
@@ -60,11 +63,17 @@ class SurrealEventStore(EventStore):
         namespace: str = "gobstopper",
         database: str = "eda",
         table: str = "gob_events",
+        username: str | None = None,
+        password: str | None = None,
+        token: str | None = None,
     ) -> None:
         self.url = url
         self.namespace = namespace
         self.database = database
         self.table = table
+        self.username = username
+        self.password = password
+        self.token = token
         self._conn = None
         self._client = None
         self._event_model = _build_event_model(table)
@@ -77,6 +86,9 @@ class SurrealEventStore(EventStore):
             url=self.url,
             namespace=self.namespace,
             database=self.database,
+            username=self.username,
+            password=self.password,
+            token=self.token,
             async_mode=True,
         )
         await self._conn.connect()
@@ -120,9 +132,9 @@ class SurrealEventStore(EventStore):
         return {
             "consumer_group": None,
             "topic": event.topic,
-            "payload_json": json.dumps(event.payload, default=str),
+            "payload_json": _EDA_JSON_ENC.encode(event.payload).decode("utf-8"),
             "created_at": self._normalize_dt(event.created_at) or self._now(),
-            "headers_json": json.dumps(event.headers or {}),
+            "headers_json": _EDA_JSON_ENC.encode(event.headers or {}).decode("utf-8"),
             "key": event.key,
             "idempotency_key": event.idempotency_key,
             "producer": event.producer,
@@ -162,12 +174,12 @@ class SurrealEventStore(EventStore):
         headers_json = self._field(record, "headers_json", "{}") or "{}"
 
         try:
-            payload = json.loads(payload_json)
+            payload = _EDA_JSON_DEC.decode(payload_json)
         except Exception:
             payload = payload_json
 
         try:
-            headers = json.loads(headers_json)
+            headers = _EDA_JSON_DEC.decode(headers_json)
             if not isinstance(headers, dict):
                 headers = {}
         except Exception:

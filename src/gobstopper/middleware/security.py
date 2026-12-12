@@ -12,11 +12,13 @@ The middleware is designed to be production-ready with secure defaults that are
 automatically enforced in production environments.
 """
 
+import copy
 import hashlib
 import hmac
 import secrets
 import time
 import os
+import msgspec
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Union, Awaitable
 
@@ -28,6 +30,7 @@ from ..sessions.storage import (
     AsyncBaseSessionStorage,
     BaseSessionStorage,
     FileSessionStorage,
+    is_valid_session_id,
     maybe_await,
 )
 
@@ -201,13 +204,19 @@ class SecurityMiddleware:
         cookie_domain: Optional[str] = None,
         cookie_max_age: int = SESSION_EXPIRATION_TIME,
         rolling_sessions: bool = False,
-        sign_session_id: bool = False,
+        sign_session_id: bool = True,
         csrf_exempt_paths: Optional[list[str]] = None,
         csrf_exempt_prefixes: Optional[list[str]] = None,
         csrf_trusted_headers: Optional[dict[str, Optional[str]]] = None,
         csrf_exempt_predicate: Optional[Callable[[Request], bool]] = None,
     ):
+        self.env = os.getenv("ENV", "development").lower()
         if not secret_key:
+            if self.env == "production" and not debug and (enable_csrf or sign_session_id):
+                raise ValueError(
+                    "SecurityMiddleware requires an explicit, persistent secret_key "
+                    "in production when CSRF or session signing is enabled."
+                )
             if not debug and (enable_csrf or sign_session_id):
                 log.warning(
                     "CSRF or session signing is enabled, but no secret_key was provided. "
@@ -350,8 +359,7 @@ class SecurityMiddleware:
             Path("./sessions")
         )
         self.cookie_name = cookie_name
-        # Determine environment and enforce secure defaults in production
-        self.env = os.getenv("ENV", "development").lower()
+        # Enforce secure defaults in production
         eff_secure = cookie_secure
         eff_httponly = cookie_httponly
         eff_samesite = cookie_samesite
@@ -456,8 +464,12 @@ class SecurityMiddleware:
         if not raw:
             return None
         if self.sign_session_id:
-            return self._verify(raw)
-        return raw
+            sid = self._verify(raw)
+        else:
+            sid = raw
+        if not is_valid_session_id(sid):
+            return None
+        return sid
 
     def _set_session_cookie(self, response: Response, session_id: str) -> None:
         cookie_value = self._sign(session_id) if self.sign_session_id else session_id
@@ -556,13 +568,23 @@ class SecurityMiddleware:
             - Sets request.session dict for application use
         """
         sid = self._get_cookie_sid(request)
-        session_data = {}
+        session_data: Dict[str, Any] = {}
         if sid:
             loaded_data = await maybe_await(self.session_storage.load(sid))
             if loaded_data is not None:
                 session_data = loaded_data
+            else:
+                # Prevent session fixation: never reuse an unknown/expired client-supplied SID.
+                sid = None
 
-        original_session = session_data.copy()
+        initial_sid = sid
+        try:
+            original_snapshot: Any = msgspec.json.encode(session_data)
+            snapshot_is_bytes = True
+        except Exception:
+            original_snapshot = copy.deepcopy(session_data)
+            snapshot_is_bytes = False
+
         request.session = session_data
         request._session_id = sid
 
@@ -570,7 +592,7 @@ class SecurityMiddleware:
         request._security = self
 
         # CSRF protection for state-changing methods
-        if self.enable_csrf and request.method in ["POST", "PUT", "DELETE", "PATCH"]:
+        if self.enable_csrf and request.method in ("POST", "PUT", "DELETE", "PATCH"):
             if not self._is_csrf_exempt_request(request):
                 ok = await self._verify_csrf_token(request, session_data)
                 if not ok:
@@ -578,10 +600,18 @@ class SecurityMiddleware:
 
         response = await call_next(request)
 
-        # Save session if it was modified or if rolling sessions are enabled.
+        # Save session if modified (including nested mutations), regenerated, or rolling.
         # If session was cleared for an existing SID, destroy and clear cookie.
-        session_modified = request.session != original_session
+        if snapshot_is_bytes:
+            try:
+                session_modified = msgspec.json.encode(request.session) != original_snapshot
+            except Exception:
+                session_modified = True
+        else:
+            session_modified = request.session != original_snapshot
+
         sid = getattr(request, "_session_id", None)
+        session_regenerated = bool(sid) and sid != initial_sid
         session_cleared = bool(sid) and session_modified and not request.session
 
         if session_cleared:
@@ -592,13 +622,13 @@ class SecurityMiddleware:
 
         should_save = (
             not session_cleared
-            and (session_modified or self.rolling_sessions)
+            and (session_modified or session_regenerated or self.rolling_sessions)
             and bool(request.session)
         )
 
         if should_save:
-            # Create new session ID if this is a new session
-            if not getattr(request, "_session_id", None):
+            # Create new session ID if this is a new session or invalid
+            if not is_valid_session_id(getattr(request, "_session_id", None)):
                 request._session_id = self.create_session_id()
 
             await maybe_await(
@@ -768,8 +798,9 @@ class SecurityMiddleware:
             "cross-origin-embedder-policy": self.coep_policy,
         }
 
+        existing_lower = {k.lower() for k in response.headers.keys()}
         for key, value in headers.items():
-            if key not in response.headers and value:
+            if key not in existing_lower and value:
                 response.headers[key] = value
 
     def create_session_id(self) -> str:
@@ -875,7 +906,7 @@ class SecurityMiddleware:
                         return Response('Login successful')
         """
         old_sid = getattr(request, "_session_id", None)
-        if not old_sid or not request.session:
+        if request.session is None:
             return None
 
         new_sid = self.create_session_id()
@@ -883,8 +914,9 @@ class SecurityMiddleware:
         # Save current session data under the new ID
         await maybe_await(self.session_storage.save(new_sid, request.session))
 
-        # Delete the old session
-        await maybe_await(self.session_storage.delete(old_sid))
+        # Delete the old session if one existed
+        if old_sid and is_valid_session_id(old_sid):
+            await maybe_await(self.session_storage.delete(old_sid))
 
         # Update the request with the new session ID
         request._session_id = new_sid

@@ -7,6 +7,7 @@ from pyecharts import options as opts
 from pyecharts.globals import CurrentConfig
 import time
 import os
+import hmac
 import psutil
 import datetime
 import aiohttp
@@ -22,23 +23,34 @@ dashboard = Blueprint("dashboard", url_prefix="/_gobstopper")
 
 DASHBOARD_TOKEN = os.getenv("GOBSTOPPER_DASHBOARD_TOKEN")
 
+
+def _get_dashboard_token():
+    return os.getenv("GOBSTOPPER_DASHBOARD_TOKEN") or DASHBOARD_TOKEN
+
+
 def check_auth(request: Request):
-    """Check if the request is authorized via token."""
-    # If a token is configured, enforce it PRIORITIZED over debug mode
-    # This matches user expectation: setting a token = enforcing security
-    if DASHBOARD_TOKEN:
-        val = request.args.get("token")
-        if not val:
+    """Check if the request is authorized via header or query token."""
+    expected = _get_dashboard_token()
+    if expected:
+        auth_hdr = request.headers.get("authorization", "")
+        token = None
+        if auth_hdr.startswith("Bearer "):
+            token = auth_hdr[7:].strip()
+        if not token:
+            token = request.headers.get("x-gobstopper-token")
+        if not token:
+            val = request.args.get("token")
+            if val:
+                token = val[0] if isinstance(val, list) else val
+        if not token:
             return False
-            
-        token = val[0] if isinstance(val, list) else val
-        return token == DASHBOARD_TOKEN
+        return hmac.compare_digest(str(token), str(expected))
 
     # Always allow in debug mode for developer convenience IF no token is set
     if getattr(request.app, 'debug', False):
         return True
 
-    # Per user request: If no token is configured and not in debug mode, 
+    # If no token is configured and not in debug mode,
     # the dashboard is disabled/hidden for security.
     return False
 
@@ -331,8 +343,12 @@ def get_base_html(token_param=""):
         const historyData = [];
         const timeLabels = [];
 
-        // Auth token
-        const TOKEN_PARAM = "{token_param}";
+        // Auth token (JSON-encoded to prevent JS injection)
+        const TOKEN_PARAM = {json.dumps(token_param).replace("<", "\\u003c").replace(">", "\\u003e")};
+
+        function escHtml(s) {{
+            return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+        }}
 
         async function refreshData() {{
             try {{
@@ -416,10 +432,10 @@ def get_base_html(token_param=""):
                     tasks.forEach(task => {{
                         const tr = document.createElement('tr');
                         tr.innerHTML = `
-                            <td>${{task.id.substring(0,8)}}</td>
-                            <td>${{task.name}}</td>
-                            <td><span class="status-badge status-running">${{task.status}}</span></td>
-                            <td>${{new Date(task.created_at * 1000).toLocaleTimeString()}}</td>
+                            <td>${{escHtml(String(task.id).substring(0,8))}}</td>
+                            <td>${{escHtml(task.name)}}</td>
+                            <td><span class="status-badge status-running">${{escHtml(task.status)}}</span></td>
+                            <td>${{escHtml(new Date(task.created_at * 1000).toLocaleTimeString())}}</td>
                         `;
                         tbody.appendChild(tr);
                     }});
@@ -446,14 +462,14 @@ def get_base_html(token_param=""):
                 routes.forEach(r => {{
                     const badges = r.methods.map(m => {{
                         const cls = KNOWN_METHODS.includes(m) ? 'method-' + m : 'method-OTHER';
-                        return `<span class="method-badge ${{cls}}">${{m}}</span>`;
+                        return `<span class="method-badge ${{cls}}">${{escHtml(m)}}</span>`;
                     }}).join('');
                     const tr = document.createElement('tr');
                     tr.innerHTML = `
                         <td>${{badges}}</td>
-                        <td><code>${{r.pattern}}</code></td>
-                        <td>${{r.name}}</td>
-                        <td style="color:var(--text-dim)">${{r.blueprint || '—'}}</td>
+                        <td><code>${{escHtml(r.pattern)}}</code></td>
+                        <td>${{escHtml(r.name)}}</td>
+                        <td style="color:var(--text-dim)">${{escHtml(r.blueprint || '—')}}</td>
                     `;
                     tbody.appendChild(tr);
                 }});
@@ -519,15 +535,17 @@ async def index(request: Request):
         return Response("<h1>403 Forbidden</h1><p>Missing or invalid access token.</p>", status=403, content_type="text/html")
         
     token_param = ""
-    if DASHBOARD_TOKEN:
-        token_param = f"token={DASHBOARD_TOKEN}"
+    expected = _get_dashboard_token()
+    if expected:
+        from urllib.parse import urlencode
+        token_param = urlencode({"token": expected})
         
     return Response(get_base_html(token_param), content_type="text/html")
 
 @dashboard.get("/routes")
 async def routes_list(request: Request):
     if not check_auth(request):
-        return Response({"error": "Unauthorized"}, status=403, content_type="application/json")
+        return JSONResponse({"error": "Unauthorized"}, status=403)
 
     app = request.app
     result = []
@@ -554,7 +572,7 @@ async def routes_list(request: Request):
 @dashboard.get("/stats")
 async def stats(request: Request):
     if not check_auth(request):
-        return Response({"error": "Unauthorized"}, status=403, content_type="application/json")
+        return JSONResponse({"error": "Unauthorized"}, status=403)
 
     process = get_process()
     mem_info = process.memory_info()

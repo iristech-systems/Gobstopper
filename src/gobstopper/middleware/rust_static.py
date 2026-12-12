@@ -9,7 +9,9 @@ When Rust components are not available, it automatically falls back to the Pytho
 implementation, making it safe to use in any environment.
 """
 
+from pathlib import Path
 from typing import Callable, Optional, Awaitable, Any
+from urllib.parse import unquote
 from ..http.request import Request
 from ..http.response import Response
 
@@ -178,29 +180,46 @@ class RustStaticMiddleware:
             - Adds security headers for HTML files
         """
         
-        # Check if this is a static file request
-        if not request.path.startswith(self.url_prefix):
+        # Check if this is a static file request (segment boundary match)
+        if self.url_prefix and not (
+            request.path == self.url_prefix
+            or request.path.startswith(self.url_prefix + "/")
+        ):
             return await call_next(request)
         
         # Use Python fallback if Rust not available
         if not self.enabled and self.fallback_to_python:
             return await self.python_fallback(request, call_next)
         
-        # Extract file path
-        file_path = request.path[len(self.url_prefix):]
+        # Extract & fast-check path (Rust StaticHandler enforces canonical root containment on cache miss)
+        raw_path = request.path[len(self.url_prefix):]
+        file_path = unquote(raw_path) if "%" in raw_path else raw_path
+        if "\x00" in file_path or "\\" in file_path or ".." in file_path:
+            return Response("Forbidden", status=403)
         
         # Try advanced serving if available
         if hasattr(self.handler, 'serve_adv'):
+            hdrs = request.headers
             result = self.handler.serve_adv(
                 file_path or '/',
-                request.headers.get('if-none-match'),
-                request.headers.get('if-modified-since'),
-                request.headers.get('range'),
-                request.headers.get('if-range'),
-                request.headers.get('accept-encoding'),
+                hdrs.get('if-none-match'),
+                hdrs.get('if-modified-since'),
+                hdrs.get('range'),
+                hdrs.get('if-range'),
+                hdrs.get('accept-encoding'),
                 self.index,
             )
             if result is None:
+                # If file exists on disk as a symlink escaping static root, return 403
+                rel_check = file_path.lstrip("/")
+                if rel_check:
+                    base_dir = Path(self.directory).resolve()
+                    try:
+                        cand = base_dir / rel_check
+                        if cand.is_symlink() or not cand.resolve().is_relative_to(base_dir):
+                            return Response("Forbidden", status=403)
+                    except (OSError, ValueError):
+                        return Response("Forbidden", status=403)
                 return await call_next(request) if self.fallthrough else Response(status=404, body=b"")
             body, headers, status = result
             # Ensure cache headers if requested
@@ -211,7 +230,7 @@ class RustStaticMiddleware:
             if ctype.startswith('text/html'):
                 headers.setdefault('x-content-type-options', 'nosniff')
                 headers.setdefault('x-frame-options', 'SAMEORIGIN')
-            return Response(body=bytes(body), status=status, headers=headers)
+            return Response(body=body if isinstance(body, bytes) else bytes(body), status=status, headers=headers)
         
         # Legacy path using simple serve
         if not file_path or file_path == '/':
@@ -380,50 +399,14 @@ class HybridStaticMiddleware:
             - Sets Vary: Accept-Encoding for proper caching
         """
         
-        if not request.path.startswith(self.url_prefix):
+        if self.url_prefix and not (
+            request.path == self.url_prefix
+            or request.path.startswith(self.url_prefix + "/")
+        ):
             return await call_next(request)
         
-        # Try Rust first for speed (it handles small files)
+        # Try Rust first for speed (serve_adv handles br/gz, ETag, 304, Range)
         if self.rust_middleware and self.rust_middleware.enabled:
-            # Check accept-encoding for brotli/gzip
-            accept_encoding = request.headers.get('accept-encoding', '')
-            
-            # Try to serve pre-compressed versions
-            file_path = request.path[len(self.url_prefix):]
-            
-            if 'br' in accept_encoding:
-                # Try .br version first
-                br_result = self.rust_middleware.handler.serve(f"{file_path}.br", None)
-                if br_result:
-                    content, _, etag, status = br_result
-                    return Response(
-                        body=bytes(content),
-                        status=status,
-                        headers={
-                            'content-encoding': 'br',
-                            'content-type': self._get_original_mime(file_path),
-                            'etag': etag,
-                            'vary': 'Accept-Encoding',
-                        }
-                    )
-            
-            if 'gzip' in accept_encoding:
-                # Try .gz version
-                gz_result = self.rust_middleware.handler.serve(f"{file_path}.gz", None)
-                if gz_result:
-                    content, _, etag, status = gz_result
-                    return Response(
-                        body=bytes(content),
-                        status=status,
-                        headers={
-                            'content-encoding': 'gzip',
-                            'content-type': self._get_original_mime(file_path),
-                            'etag': etag,
-                            'vary': 'Accept-Encoding',
-                        }
-                    )
-            
-            # Try regular Rust serving
             response = await self.rust_middleware(request, call_next)
             if response and response.status != 404:
                 return response

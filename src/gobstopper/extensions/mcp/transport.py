@@ -119,9 +119,30 @@ class STDIOTransport:
             }
 
 
-async def mcp_handler(request, server: MCPServer):
-    """Handle MCP HTTP requests via Gobstopper RSGI."""
+async def mcp_handler(
+    request,
+    server: MCPServer,
+    *,
+    auth: Any = None,
+    component_auth: Any = None,
+):
+    """Handle MCP HTTP requests via Gobstopper RSGI with optional auth/RBAC."""
     from gobstopper.http.response import JSONResponse, Response
+
+    auth_ctx = None
+    effective_auth = auth or (getattr(component_auth, "auth", None) if component_auth else None)
+    if effective_auth is not None:
+        token = request.headers.get("authorization")
+        auth_ctx = effective_auth.get_auth_context(token)
+        if not auth_ctx.authenticated:
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "error": {"code": -32001, "message": "Unauthorized"},
+                    "id": None,
+                },
+                status=401,
+            )
 
     if request.method == "GET":
         manifest = server.get_manifest()
@@ -129,6 +150,15 @@ async def mcp_handler(request, server: MCPServer):
 
     elif request.method == "POST":
         body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "error": {"code": -32600, "message": "Invalid Request"},
+                    "id": None,
+                },
+                status=400,
+            )
 
         jsonrpc_version = body.get("jsonrpc")
         if jsonrpc_version != "2.0":
@@ -143,7 +173,33 @@ async def mcp_handler(request, server: MCPServer):
 
         method = body.get("method")
         params = body.get("params", {})
+        if not isinstance(params, dict):
+            params = {}
         id = body.get("id")
+
+        if component_auth is not None and auth_ctx is not None:
+            if method == "tools/call":
+                tool_name = params.get("name", "")
+                if not component_auth.check_tool_access(tool_name, auth_ctx):
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32003, "message": "Forbidden"},
+                        },
+                        status=403,
+                    )
+            elif method == "resources/read":
+                uri = params.get("uri", "")
+                if not component_auth.check_resource_access(uri, auth_ctx):
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32003, "message": "Forbidden"},
+                        },
+                        status=403,
+                    )
 
         try:
             result = await server.handle_request(method, params)
@@ -166,7 +222,15 @@ async def mcp_handler(request, server: MCPServer):
     return Response("Method not allowed", status=405)
 
 
-def mount_mcp(app, path: str, server: MCPServer, *, enable_docs: bool = True):
+def mount_mcp(
+    app,
+    path: str,
+    server: MCPServer,
+    *,
+    enable_docs: bool = True,
+    auth: Any = None,
+    component_auth: Any = None,
+):
     """
     Mount MCP endpoint on a Gobstopper app served by Granian/RSGI.
 
@@ -181,24 +245,15 @@ def mount_mcp(app, path: str, server: MCPServer, *, enable_docs: bool = True):
         path: URL path for MCP endpoint (e.g., "/mcp")
         server: The MCPServer instance with tools/resources/prompts
         enable_docs: If True (default), also mount docs UI at {path}/ui
-
-    Example:
-        app = Gobstopper(__name__)
-        mcp = MCP(app)
-
-        @mcp.tool()
-        def search(query: str):
-            return [{"id": 1}]
-
-        mount_mcp(app, "/mcp", mcp.server)
-
-        # Run with: granian --interface rsgi main:app
-        # Docs available at: http://localhost:8000/mcp/ui
+        auth: Optional ``MCPAuth`` instance for token authentication
+        component_auth: Optional ``ComponentAuth`` instance for per-tool/resource RBAC
     """
     from gobstopper.http.routing import RouteHandler
 
     async def handler(request):
-        return await mcp_handler(request, server)
+        return await mcp_handler(
+            request, server, auth=auth, component_auth=component_auth
+        )
 
     route_handler = RouteHandler(path, handler, ["GET", "POST"])
 

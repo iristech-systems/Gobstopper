@@ -1,6 +1,7 @@
 # src/gobstopper/sessions/sql_storage.py
 import datetime
-import json
+import re
+import msgspec
 from typing import Any, Dict, Optional, TYPE_CHECKING
 
 try:
@@ -10,7 +11,9 @@ except ImportError:
     ASYNCPG_AVAILABLE = False
     asyncpg = None
 
-from .storage import SESSION_EXPIRATION_TIME, AsyncBaseSessionStorage
+from .storage import SESSION_EXPIRATION_TIME, AsyncBaseSessionStorage, is_valid_session_id
+
+_SAFE_TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
 
 if TYPE_CHECKING or ASYNCPG_AVAILABLE:
     if ASYNCPG_AVAILABLE:
@@ -30,11 +33,15 @@ class PostgresSessionStorage(AsyncBaseSessionStorage):
     ):
         if not ASYNCPG_AVAILABLE:
             raise ImportError("asyncpg is required for PostgresSessionStorage. Install it with: pip install asyncpg")
+        if not _SAFE_TABLE_RE.fullmatch(table):
+            raise ValueError(f"Unsafe SQL table identifier: {table!r}")
         self.pool = pool
         self.ttl = ttl_seconds
         self.table = table
 
     async def load(self, session_id: str) -> Optional[Dict[str, Any]]:
+        if not is_valid_session_id(session_id):
+            return None
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
                 f"SELECT data, expires_at FROM {self.table} WHERE session_id=$1",
@@ -51,9 +58,12 @@ class PostgresSessionStorage(AsyncBaseSessionStorage):
             data = row["data"]
             if isinstance(data, dict):
                 return data
-            return json.loads(data)
+            decoded = msgspec.json.decode(data)
+            return decoded if isinstance(decoded, dict) else None
 
     async def save(self, session_id: str, data: Dict[str, Any]) -> None:
+        if not is_valid_session_id(session_id):
+            raise ValueError("Invalid session_id")
         expires = datetime.datetime.now(
             datetime.timezone.utc
         ) + datetime.timedelta(seconds=self.ttl)
@@ -66,11 +76,13 @@ class PostgresSessionStorage(AsyncBaseSessionStorage):
                   SET data = EXCLUDED.data, expires_at = EXCLUDED.expires_at
             """,
                 session_id,
-                json.dumps(data),
+                msgspec.json.encode(data).decode("utf-8"),
                 expires,
             )
 
     async def delete(self, session_id: str) -> None:
+        if not is_valid_session_id(session_id):
+            return
         async with self.pool.acquire() as conn:
             await conn.execute(
                 f"DELETE FROM {self.table} WHERE session_id=$1", session_id

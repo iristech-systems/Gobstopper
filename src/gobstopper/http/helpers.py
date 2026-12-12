@@ -429,10 +429,15 @@ def send_from_directory(directory: str | Path, filename: str, **kwargs) -> FileR
         :func:`secure_filename`: Sanitize filenames
     """
     from pathlib import Path
+    from urllib.parse import unquote
+
+    decoded_name = unquote(filename)
+    if "\x00" in decoded_name or "\\" in decoded_name:
+        raise PermissionError(f"Invalid file path: {filename}")
 
     # Convert to Path objects
     base_dir = Path(directory).resolve()
-    requested_file = base_dir / filename
+    requested_file = base_dir / decoded_name
 
     # Resolve to canonical path (follows symlinks, removes ..)
     try:
@@ -440,8 +445,8 @@ def send_from_directory(directory: str | Path, filename: str, **kwargs) -> FileR
     except (OSError, RuntimeError) as e:
         raise PermissionError(f"Invalid file path: {filename}") from e
 
-    # Security check: ensure resolved path is within base directory
-    if not str(requested_file).startswith(str(base_dir)):
+    # Security check: ensure resolved path is strictly within base directory
+    if not requested_file.is_relative_to(base_dir):
         raise PermissionError(f"Access denied: {filename} is outside allowed directory")
 
     # Check file exists

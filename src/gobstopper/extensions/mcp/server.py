@@ -6,12 +6,14 @@ Handles MCP protocol communication and component management.
 
 import asyncio
 import inspect
-import json
 import re
 import sys
 from typing import Any, Callable, Dict, List, Optional, Set, Union
 from dataclasses import dataclass, field
 from enum import Enum
+import msgspec
+
+_MCP_JSON_ENC = msgspec.json.Encoder()
 
 from .decorators import (
     get_tool_metadata,
@@ -73,14 +75,16 @@ class Resource:
         if not self.is_template:
             return {} if uri == self.uri else None
 
-        # Convert URI template to regex
-        pattern = self.uri
-        for match in re.finditer(r"\{([^}]+)\}", pattern):
+        # Escape literal URI parts so dots/regex metacharacters match literally
+        parts: list[str] = []
+        last_idx = 0
+        for match in re.finditer(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", self.uri):
+            parts.append(re.escape(self.uri[last_idx : match.start()]))
             param_name = match.group(1)
-            pattern = pattern.replace(
-                "{" + param_name + "}", f"(?P<{param_name}>[^/]+)"
-            )
-        pattern = f"^{pattern}$"
+            parts.append(f"(?P<{param_name}>[^/]+)")
+            last_idx = match.end()
+        parts.append(re.escape(self.uri[last_idx:]))
+        pattern = "^" + "".join(parts) + "$"
 
         match = re.match(pattern, uri)
         if match:
@@ -457,7 +461,7 @@ class MCPServer:
 
         try:
             result = await tool.run(arguments)
-            return {"content": [{"type": "text", "text": json.dumps(result)}]}
+            return {"content": [{"type": "text", "text": _MCP_JSON_ENC.encode(result).decode("utf-8")}]}
         except Exception as e:
             return {"content": [{"type": "text", "text": str(e)}], "isError": True}
 
@@ -475,7 +479,7 @@ class MCPServer:
                     {
                         "uri": uri,
                         "mimeType": resource.mime_type,
-                        "text": json.dumps(result),
+                        "text": _MCP_JSON_ENC.encode(result).decode("utf-8"),
                     }
                 ]
             }
@@ -493,7 +497,7 @@ class MCPServer:
                         {
                             "uri": uri,
                             "mimeType": template.mime_type,
-                            "text": json.dumps(result),
+                            "text": _MCP_JSON_ENC.encode(result).decode("utf-8"),
                         }
                     ]
                 }
@@ -768,7 +772,15 @@ class MCP:
         self.server.disable_tags(tags)
         return self
 
-    def mount(self, app=None, path: Optional[str] = None):
+    def mount(
+        self,
+        app=None,
+        path: Optional[str] = None,
+        *,
+        enable_docs: bool = True,
+        auth: Any = None,
+        component_auth: Any = None,
+    ):
         """
         Mount MCP endpoint on a Gobstopper app served by Granian/RSGI.
 
@@ -780,6 +792,9 @@ class MCP:
         Args:
             app: Gobstopper app instance (uses self.app if not provided)
             path: URL path for MCP endpoint (default "/mcp" or blueprint-prefixed)
+            enable_docs: Whether to also mount docs UI at ``{path}/ui``
+            auth: Optional ``MCPAuth`` instance to enforce Bearer token authentication
+            component_auth: Optional ``ComponentAuth`` instance for tool/resource RBAC
         """
         from .transport import mount_mcp
 
@@ -793,7 +808,14 @@ class MCP:
             else:
                 path = "/mcp"
 
-        mount_mcp(app, path, self.server)
+        mount_mcp(
+            app,
+            path,
+            self.server,
+            enable_docs=enable_docs,
+            auth=auth,
+            component_auth=component_auth,
+        )
 
     def run(self, transport: str = "stdio"):
         """
