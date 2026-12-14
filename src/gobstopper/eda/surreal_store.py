@@ -1,25 +1,45 @@
 from __future__ import annotations
 
 import asyncio
-import msgspec
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-_EDA_JSON_ENC = msgspec.json.Encoder(enc_hook=str)
-_EDA_JSON_DEC = msgspec.json.Decoder()
-
-from surrealdb import RecordID
-from surrealengine import Document
-from surrealengine.context import using_connection
-from surrealengine.exceptions import DoesNotExist
-from surrealengine.fields import DateTimeField, IntField, StringField
-from surrealengine.connection import create_connection
+import msgspec
 
 from .interfaces import EventStore
 from .models import EventEnvelope
 
+try:
+    from surrealdb import RecordID
+    from surrealengine import Document
+    from surrealengine.connection import create_connection
+    from surrealengine.context import using_connection
+    from surrealengine.exceptions import DoesNotExist
+    from surrealengine.fields import DateTimeField, IntField, StringField
+
+    _SURREAL_AVAILABLE = True
+except ImportError:  # pragma: no cover - optional extra (gobstopper[eda])
+    RecordID = None  # type: ignore[assignment]
+    Document = None  # type: ignore[assignment]
+    create_connection = None  # type: ignore[assignment]
+    using_connection = None  # type: ignore[assignment]
+    DoesNotExist = Exception  # type: ignore[assignment]
+    DateTimeField = None  # type: ignore[assignment]
+    IntField = None  # type: ignore[assignment]
+    StringField = None  # type: ignore[assignment]
+    _SURREAL_AVAILABLE = False
+
+_EDA_JSON_ENC = msgspec.json.Encoder(enc_hook=str)
+_EDA_JSON_DEC = msgspec.json.Decoder()
+
 
 def _build_event_model(table: str):
+    if not _SURREAL_AVAILABLE:
+        raise ImportError(
+            "SurrealEventStore requires optional EDA dependencies. "
+            "Install with: pip install 'gobstopper[eda]'"
+        )
+
     class EventRecord(Document):
         consumer_group = StringField(required=False)
         topic = StringField(required=True)
@@ -67,6 +87,11 @@ class SurrealEventStore(EventStore):
         password: str | None = None,
         token: str | None = None,
     ) -> None:
+        if not _SURREAL_AVAILABLE:
+            raise ImportError(
+                "SurrealEventStore requires optional EDA dependencies. "
+                "Install with: pip install 'gobstopper[eda]'"
+            )
         self.url = url
         self.namespace = namespace
         self.database = database
