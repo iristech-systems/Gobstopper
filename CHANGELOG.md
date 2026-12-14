@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.2] - 2026-12-14
+
+### Fixed
+
+- **Base Install Optional Dependency Guard (`gobstopper.eda.surreal_store`)**: Guarded top-level `surrealdb` and `surrealengine` imports in `SurrealEventStore` behind `try / except ImportError` so base installs (`pip install gobstopper` without `[eda]`) import cleanly with zero optional dependencies, raising a clear `ImportError("Install with: pip install 'gobstopper[eda]'")` only if `SurrealEventStore` is instantiated.
+- **Regression Test (`tests/test_base_install_imports.py`)**: Added an isolated-interpreter test blocking all 14 optional extras (`surrealdb`, `surrealengine`, `duckdb`, `jinja2`, `click`, `pyecharts`, `psutil`, `aiohttp`, `redis`, `asyncpg`, `opentelemetry`, `sentry_sdk`, `anyio`, `httpx`) to guarantee base `import gobstopper`, app startup, `TestClient`, OpenAPI, and MCP never regress on optional dependencies.
+
 ## [0.6.1] - 2026-12-12
 
 Native RSGI `sentry-sdk` integration (`gobstopper[sentry]`) plus code quality, reliability, and security polish from full SonarQube analysis (**0 Bugs, 0 Vulnerabilities, 0 Code Smells, 0 Security Hotspots** — all **A** ratings).

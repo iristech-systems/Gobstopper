@@ -1,6 +1,6 @@
 [project]
 name = "gobstopper"
-version = "0.6.1"
+version = "0.6.2"
 description = "Enterprise-grade, Rust-accelerated RSGI async web framework for Python — Flask-like ergonomics at bare-metal Granian speeds with OpenAPI 3.2 and MCP 2026-07-28"
 readme = "README.md"
 license = {text = "MIT"}
